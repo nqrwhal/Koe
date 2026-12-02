@@ -3,8 +3,10 @@
 #   curl -fsSL https://raw.githubusercontent.com/nqrwhal/Koe/main/install.sh | sh
 #
 #   KOE_INSTALL_DIR=…   install somewhere other than /Applications (or ~/Applications); doesn't launch
-#   KOE_VERSION=…       install a specific release tag (e.g. 0.5 or v0.5); defaults to latest
+#   KOE_VERSION=…       install a specific release tag (e.g. 0.6.0 or v0.6.0); defaults to latest
 #   KOE_ANE_ONLY=1      download only Neural Engine models (~715 MB) and use ANE Solo mode
+#   KOE_QWEN_ASR=…      second ASR variant in Hybrid mode (0.6b-4bit [default] or 0.6b-8bit)
+#   KOE_FUSER=…         fuser LLM (qwen3-0.6b, qwen3.5-0.8b, qwen3-1.7b, gemma4-e2b, gemma4-e4b)
 #   KOE_SKIP_MODELS=1   skip the models now; Koe downloads them the first time it opens
 #   KOE_ZIP_URL=…       install from another Koe.zip (for testing a build)
 set -eu
@@ -163,6 +165,10 @@ if [ "${KOE_SKIP_MODELS:-}" != 1 ]; then
         model_note="about 2.4 GB, downloaded once and kept on this Mac"
         if [ -n "${KOE_FUSER:-}" ]; then
             set -- "$@" --fuser "$KOE_FUSER"
+        fi
+        if [ -n "${KOE_QWEN_ASR:-}" ]; then
+            set -- "$@" --qwen-asr "$KOE_QWEN_ASR"
+            defaults write com.yufei.koe koe.qwenASRVariant -string "$KOE_QWEN_ASR"
         fi
     fi
     say ""

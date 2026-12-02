@@ -163,11 +163,75 @@ enum SpacingMode: String, Codable, CaseIterable, Identifiable {
     var description: String {
         switch self {
         case .smart:
-            return "Reads the character before the cursor via Accessibility to add a leading space only when needed, avoiding \"word .\" gaps."
+            return "Reads text around the cursor via Accessibility to match leading/trailing spacing and avoid \"word .\" gaps."
         case .trailingSpace:
             return "Always appends a single space after pasted text."
         case .none:
             return "Pastes the transcript verbatim with no extra leading or trailing space."
+        }
+    }
+}
+
+enum PostProcessingMode: String, Codable, CaseIterable, Identifiable {
+    case off = "off"
+    case auto = "auto"
+    case alwaysLLM = "always-llm"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .off: return "Off (Verbatim Raw)"
+        case .auto: return "Auto (Self-Corrections & Context)"
+        case .alwaysLLM: return "Always Polish (LLM)"
+        }
+    }
+
+    var description: String {
+        switch self {
+        case .off:
+            return "Outputs raw speech recognition text verbatim without filler stripping, self-correction cleanup, or selection rewrites."
+        case .auto:
+            return "Applies fast deterministic cleanup + cursor casing everywhere, and runs the LLM pass for self-corrections and ambiguous context terms."
+        case .alwaysLLM:
+            return "Runs the contextual LLM cleanup pass on every Hybrid dictation to refine punctuation, tone, and self-corrections."
+        }
+    }
+}
+
+enum ContextPromptMode: String, Codable, CaseIterable, Identifiable {
+    case off = "off"
+    case termsOnly = "terms"
+    case full = "full"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .off: return "Off"
+        case .termsOnly: return "Terms Only"
+        case .full: return "Full (Surrounding Text + Terms)"
+        }
+    }
+}
+
+enum QwenASRVariant: String, Codable, CaseIterable, Identifiable {
+    case qwen06B4Bit = "0.6b-4bit"
+    case qwen06B8Bit = "0.6b-8bit"
+
+    var id: String { rawValue }
+
+    var repoID: String {
+        switch self {
+        case .qwen06B4Bit: return "mlx-community/Qwen3-ASR-0.6B-4bit"
+        case .qwen06B8Bit: return "mlx-community/Qwen3-ASR-0.6B-8bit"
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .qwen06B4Bit: return "Qwen3-ASR 0.6B (4-bit, ~0.7 GB)"
+        case .qwen06B8Bit: return "Qwen3-ASR 0.6B (8-bit, ~1.0 GB)"
         }
     }
 }
@@ -452,6 +516,12 @@ final class AppSettings: ObservableObject {
         static let removeFillers = "koe.removeFillers"
         static let collapseStutters = "koe.collapseStutters"
         static let smartPunctuationCleanup = "koe.smartPunctuationCleanup"
+        static let contextAwarenessEnabled = "koe.contextAwarenessEnabled"
+        static let screenContextEnabled = "koe.screenContextEnabled"
+        static let selectionCommandsEnabled = "koe.selectionCommandsEnabled"
+        static let postProcessingMode = "koe.postProcessingMode"
+        static let contextPromptMode = "koe.contextPromptMode"
+        static let qwenASRVariant = "koe.qwenASRVariant"
         static let spacingMode = "koe.spacingMode"
         static let saveRecordings = "saveRecordings"
     }
@@ -531,6 +601,24 @@ final class AppSettings: ObservableObject {
     @Published var smartPunctuationCleanup: Bool {
         didSet { save(smartPunctuationCleanup, forKey: Keys.smartPunctuationCleanup) }
     }
+    @Published var contextAwarenessEnabled: Bool {
+        didSet { save(contextAwarenessEnabled, forKey: Keys.contextAwarenessEnabled) }
+    }
+    @Published var screenContextEnabled: Bool {
+        didSet { save(screenContextEnabled, forKey: Keys.screenContextEnabled) }
+    }
+    @Published var selectionCommandsEnabled: Bool {
+        didSet { save(selectionCommandsEnabled, forKey: Keys.selectionCommandsEnabled) }
+    }
+    @Published var postProcessingMode: PostProcessingMode {
+        didSet { save(postProcessingMode.rawValue, forKey: Keys.postProcessingMode) }
+    }
+    @Published var contextPromptMode: ContextPromptMode {
+        didSet { save(contextPromptMode.rawValue, forKey: Keys.contextPromptMode) }
+    }
+    @Published var qwenASRVariant: QwenASRVariant {
+        didSet { save(qwenASRVariant.rawValue, forKey: Keys.qwenASRVariant); scheduleNotify(\.pendingModelNotify) { $0.onModelConfigChanged } }
+    }
     @Published var spacingMode: SpacingMode {
         didSet { save(spacingMode.rawValue, forKey: Keys.spacingMode) }
     }
@@ -589,6 +677,12 @@ final class AppSettings: ObservableObject {
         removeFillers = defaults.object(forKey: Keys.removeFillers) as? Bool ?? true
         collapseStutters = defaults.object(forKey: Keys.collapseStutters) as? Bool ?? true
         smartPunctuationCleanup = defaults.object(forKey: Keys.smartPunctuationCleanup) as? Bool ?? true
+        contextAwarenessEnabled = defaults.object(forKey: Keys.contextAwarenessEnabled) as? Bool ?? true
+        screenContextEnabled = defaults.object(forKey: Keys.screenContextEnabled) as? Bool ?? true
+        selectionCommandsEnabled = defaults.object(forKey: Keys.selectionCommandsEnabled) as? Bool ?? true
+        postProcessingMode = defaults.string(forKey: Keys.postProcessingMode).flatMap(PostProcessingMode.init) ?? .auto
+        contextPromptMode = defaults.string(forKey: Keys.contextPromptMode).flatMap(ContextPromptMode.init) ?? .termsOnly
+        qwenASRVariant = defaults.string(forKey: Keys.qwenASRVariant).flatMap(QwenASRVariant.init) ?? .qwen06B4Bit
         spacingMode = defaults.string(forKey: Keys.spacingMode).flatMap(SpacingMode.init) ?? .smart
         saveRecordings = defaults.bool(forKey: Keys.saveRecordings)
         loading = false
@@ -619,6 +713,12 @@ final class AppSettings: ObservableObject {
             removeFillers: removeFillers,
             collapseStutters: collapseStutters,
             smartPunctuationCleanup: smartPunctuationCleanup,
+            contextAwarenessEnabled: contextAwarenessEnabled,
+            screenContextEnabled: screenContextEnabled,
+            selectionCommandsEnabled: selectionCommandsEnabled,
+            postProcessingMode: postProcessingMode,
+            contextPromptMode: contextPromptMode,
+            qwenASRVariant: qwenASRVariant,
             spacingMode: spacingMode
         )
     }
@@ -662,5 +762,11 @@ struct TuningOptions: Sendable, Equatable {
     var removeFillers: Bool = true
     var collapseStutters: Bool = true
     var smartPunctuationCleanup: Bool = true
+    var contextAwarenessEnabled: Bool = true
+    var screenContextEnabled: Bool = true
+    var selectionCommandsEnabled: Bool = true
+    var postProcessingMode: PostProcessingMode = .auto
+    var contextPromptMode: ContextPromptMode = .termsOnly
+    var qwenASRVariant: QwenASRVariant = .qwen06B4Bit
     var spacingMode: SpacingMode = .smart
 }

@@ -23,14 +23,18 @@ final class Pipeline {
 
     struct Result: Sendable {
         let text: String
+        let rawText: String
         let baseText: String
         let qwenText: String?
-        let route: String  // "ane-solo", "base-only", "agree", "fuse", "qwen-fallback"
+        let route: String  // "ane-solo", "base-only", "agree", "fuse", "qwen-fallback", "rewrite", "raw"
         let choices: Int
         let baseMs: Int
         let qwenMs: Int
         let fuseMs: Int
+        let cleanupMs: Int
         let modelSummary: String
+        let contextTermsUsed: [String]
+        let wasSelectionRewrite: Bool
     }
 
     private let base = Transcriber()
@@ -148,8 +152,8 @@ final class Pipeline {
 
         MLX.Memory.cacheLimit = Fuser.defaultCacheLimitBytes
         do {
-            status("Loading Qwen3-ASR…")
-            try await qwen.load()
+            status("Loading \(opts.qwenASRVariant.rawValue)…")
+            try await qwen.load(variant: opts.qwenASRVariant)
             status("Loading \(opts.fuserModel.displayName)…")
             try await fuser.load(opts.fuserModel)
             touchActivity()
@@ -224,10 +228,12 @@ final class Pipeline {
 
         MLX.Memory.cacheLimit = Fuser.defaultCacheLimitBytes
         do {
-            if !(await qwen.isLoaded) {
+            let qwenLoaded = await qwen.isLoaded
+            let qwenVar = await qwen.currentVariant
+            if !qwenLoaded || qwenVar != newOptions.qwenASRVariant {
                 onEvent(ModelSyncEvent(
                     phase: .loading,
-                    message: "Loading Qwen3-ASR…",
+                    message: "Loading \(newOptions.qwenASRVariant.displayName)…",
                     progress: nil,
                     baseReady: true
                 ))
@@ -236,7 +242,7 @@ final class Pipeline {
                     baseReady: true,
                     onEvent: onEvent
                 )
-                try await qwen.load(progress: qwenProgress)
+                try await qwen.load(variant: newOptions.qwenASRVariant, progress: qwenProgress)
             }
 
             if await fuser.currentModel != newOptions.fuserModel {
@@ -315,14 +321,48 @@ final class Pipeline {
     }
 
     /// Starts a live transcription session using either continuous ANE streaming or conservative pause cuts.
-    func startLive(options overrideOptions: TuningOptions? = nil) async -> LiveTranscription? {
+    func startLive(
+        options overrideOptions: TuningOptions? = nil,
+        context dictationContext: DictationContext = .empty
+    ) async -> LiveTranscription? {
         let opts = overrideOptions ?? currentOptions
+        await prepareContextVocabularyIfNeeded(options: opts, context: dictationContext)
         let baseStreaming = await base.supportsStreamingSession
         if opts.engineMode == .aneSolo && opts.baseModel.supportsNativeStreaming && baseStreaming {
-            return LiveTranscription(pipeline: self, vad: vad, options: opts, nativeStreaming: true)
+            return LiveTranscription(
+                pipeline: self,
+                vad: vad,
+                options: opts,
+                dictationContext: dictationContext,
+                nativeStreaming: true
+            )
         }
         guard let vad else { return nil }
-        return LiveTranscription(pipeline: self, vad: vad, options: opts, nativeStreaming: false)
+        return LiveTranscription(
+            pipeline: self,
+            vad: vad,
+            options: opts,
+            dictationContext: dictationContext,
+            nativeStreaming: false
+        )
+    }
+
+    private func prepareContextVocabularyIfNeeded(options opts: TuningOptions, context: DictationContext) async {
+        guard opts.engineMode == .aneSolo && opts.ctcVocabBoosting else { return }
+        let personalSnap = stateLock.withLock { personal }
+        let extraTerms: [String]
+        if opts.contextAwarenessEnabled && !context.isSensitiveField {
+            extraTerms = context.extractedTerms.filter { ContextTermExtractor.isNonEnglishDomainTerm($0) }
+        } else {
+            extraTerms = []
+        }
+        var seen = Set<String>()
+        let combined = (personalSnap + extraTerms)
+            .filter { seen.insert($0.lowercased()).inserted }
+            .prefix(25)
+        if !combined.isEmpty {
+            await base.configureVocabularyBoosting(terms: Array(combined))
+        }
     }
 
     func warmUp() async {
@@ -368,7 +408,7 @@ final class Pipeline {
             return
         }
         let task = Task {
-            try? await qwen.load()
+            try? await qwen.load(variant: opts.qwenASRVariant)
             try? await fuser.load(opts.fuserModel)
             touchActivity()
             startIdleWatcher()
@@ -418,33 +458,85 @@ final class Pipeline {
     func finishBaseStream() async throws -> String { try await base.finishStream() }
     func cancelBaseStream() async { await base.cancelStream() }
 
-    func finishNativeStreamResult(rawBase: String, baseMs: Int, options: TuningOptions) async -> Result {
+    func finishNativeStreamResult(
+        rawBase: String,
+        baseMs: Int,
+        options: TuningOptions,
+        context dictationContext: DictationContext = .empty
+    ) async -> Result {
         await reloadVocabularyIfNeeded()
         touchActivity()
-        let (spellerSnap, termsSnap, replSnap) = stateLock.withLock { (speller, terms, replacements) }
-        let normalized = spellerSnap.normalize(rawBase)
-        let cleaned = TextCleaner.clean(
-            normalized,
-            options: options,
-            lowercasePreservingTerms: termsSnap,
-            replacements: replSnap
-        )
-        return Result(
-            text: cleaned,
-            baseText: rawBase,
-            qwenText: nil,
+        return await finalizeTranscript(
+            rawCandidate: rawBase,
             route: "ane-solo",
             choices: 0,
+            baseText: rawBase,
+            qwenText: nil,
             baseMs: baseMs,
             qwenMs: 0,
             fuseMs: 0,
-            modelSummary: "\(options.baseModel.shortName)\(options.ctcVocabBoosting ? " + CTC" : "")"
+            modelSummary: "\(options.baseModel.shortName)\(options.ctcVocabBoosting ? " + CTC" : "")",
+            options: options,
+            context: dictationContext
         )
     }
 
-    func cleanFinalText(_ text: String, options: TuningOptions) -> String {
+    func cleanFinalText(
+        _ text: String,
+        options: TuningOptions,
+        context dictationContext: DictationContext = .empty
+    ) -> String {
+        guard options.postProcessingMode != .off else {
+            return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         let (termsSnap, replSnap) = stateLock.withLock { (terms, replacements) }
-        return TextCleaner.clean(text, options: options, lowercasePreservingTerms: termsSnap, replacements: replSnap)
+        let contextTerms = (options.contextAwarenessEnabled && !dictationContext.isSensitiveField) ? dictationContext.extractedTerms : []
+        let cleaned = TextCleaner.clean(
+            text,
+            options: options,
+            lowercasePreservingTerms: termsSnap + contextTerms,
+            replacements: replSnap
+        )
+        if options.contextAwarenessEnabled && !dictationContext.isSensitiveField
+            && (!dictationContext.beforeCursor.isEmpty || !dictationContext.afterCursor.isEmpty)
+        {
+            return TextCleaner.adaptToCursorContext(
+                cleaned,
+                beforeCursor: dictationContext.beforeCursor,
+                afterCursor: dictationContext.afterCursor,
+                preservedTerms: termsSnap + contextTerms
+            )
+        }
+        return cleaned
+    }
+
+    /// Runs the post-processing / self-correction / selection-rewrite stage directly on a pre-transcribed text (used by benchmarks).
+    func processTextOnly(
+        _ rawInput: String,
+        context dictationContext: DictationContext = .empty,
+        options overrideOptions: TuningOptions? = nil
+    ) async -> Result {
+        await reloadVocabularyIfNeeded()
+        let opts = overrideOptions ?? currentOptions
+        if opts.engineMode == .hybrid {
+            let fuserModel = await fuser.currentModel
+            if fuserModel != opts.fuserModel {
+                await ensureHybridLoaded(opts)
+            }
+        }
+        return await finalizeTranscript(
+            rawCandidate: rawInput,
+            route: opts.engineMode == .aneSolo ? "ane-solo" : "agree",
+            choices: 0,
+            baseText: rawInput,
+            qwenText: nil,
+            baseMs: 0,
+            qwenMs: 0,
+            fuseMs: 0,
+            modelSummary: "text-only",
+            options: opts,
+            context: dictationContext
+        )
     }
 
     func continues(_ previous: String, _ next: String, relaxed: Bool = false) async -> Bool {
@@ -452,70 +544,78 @@ final class Pipeline {
     }
 
     /// Expects 16 kHz mono samples. `context` is the final text preceding this piece, if any.
-    func transcribe(_ samples: [Float], context preceding: String? = nil, options overrideOptions: TuningOptions? = nil) async throws -> Result {
+    func transcribe(
+        _ samples: [Float],
+        context preceding: String? = nil,
+        dictationContext: DictationContext = .empty,
+        options overrideOptions: TuningOptions? = nil
+    ) async throws -> Result {
         await reloadVocabularyIfNeeded()
         touchActivity()
         let opts = overrideOptions ?? currentOptions
-        let (personalSnap, termsSnap, spellerSnap, replSnap) = stateLock.withLock {
+        let (personalSnap, termsSnap, spellerSnap, _) = stateLock.withLock {
             (personal, terms, speller, replacements)
         }
+        let contextTerms = (opts.contextAwarenessEnabled && !dictationContext.isSensitiveField) ? dictationContext.extractedTerms : []
 
         if opts.engineMode == .aneSolo {
+            await prepareContextVocabularyIfNeeded(options: opts, context: dictationContext)
             let (rawBase, baseMs) = try await timed { try await self.base.transcribe(samples, sampleRate: 16_000) }
-            let normalized = spellerSnap.normalize(rawBase)
-            let cleaned = TextCleaner.clean(
-                normalized,
-                options: opts,
-                lowercasePreservingTerms: termsSnap,
-                replacements: replSnap
-            )
-            return Result(
-                text: cleaned,
-                baseText: rawBase,
-                qwenText: nil,
+            return await finalizeTranscript(
+                rawCandidate: rawBase,
                 route: "ane-solo",
                 choices: 0,
+                baseText: rawBase,
+                qwenText: nil,
                 baseMs: baseMs,
                 qwenMs: 0,
                 fuseMs: 0,
-                modelSummary: "\(opts.baseModel.shortName)\(opts.ctcVocabBoosting ? " + CTC" : "")"
+                modelSummary: "\(opts.baseModel.shortName)\(opts.ctcVocabBoosting ? " + CTC" : "")",
+                options: opts,
+                context: dictationContext
             )
         }
 
         // Hybrid mode: ensure GPU models are loaded if they were auto-unloaded while idle.
         let qwenLoaded = await qwen.isLoaded
+        let qwenVar = await qwen.currentVariant
         let fuserModel = await fuser.currentModel
-        if !qwenLoaded || fuserModel != opts.fuserModel {
+        if !qwenLoaded || qwenVar != opts.qwenASRVariant || fuserModel != opts.fuserModel {
             await ensureHybridLoaded(opts)
         }
 
+        let promptMode: ContextPromptMode = (opts.contextAwarenessEnabled && !dictationContext.isSensitiveField) ? opts.contextPromptMode : .off
+        let qwenPrompt = dictationContext.qwenContextPrompt(mode: promptMode)
         async let baseRun = timed { try await self.base.transcribe(samples, sampleRate: 16_000) }
-        async let qwenRun = timed { await self.qwen.transcribe(samples) }
+        async let qwenRun = timed { await self.qwen.transcribe(samples, context: qwenPrompt) }
         let (rawA, baseMs) = try await baseRun
         let (rawB, qwenMs) = await qwenRun
-        let a = spellerSnap.normalize(rawA)
+        let a = spellerSnap.normalize(rawA, contextTerms: contextTerms)
 
         guard let rawB, !rawB.isEmpty else {
-            let cleaned = TextCleaner.clean(a, options: opts, lowercasePreservingTerms: termsSnap, replacements: replSnap)
-            return Result(
-                text: cleaned,
-                baseText: rawA,
-                qwenText: nil,
+            return await finalizeTranscript(
+                rawCandidate: a,
                 route: "base-only",
                 choices: 0,
+                baseText: rawA,
+                qwenText: nil,
                 baseMs: baseMs,
                 qwenMs: qwenMs,
                 fuseMs: 0,
-                modelSummary: opts.baseModel.shortName
+                modelSummary: opts.baseModel.shortName,
+                options: opts,
+                context: dictationContext
             )
         }
 
-        let b = spellerSnap.normalize(rawB)
+        let b = spellerSnap.normalize(rawB, contextTerms: contextTerms)
         let disagreements = Disagreements(
             a: a,
             b: b,
             terms: personalSnap,
-            baseHasNativePunctuation: opts.baseModel.hasNativePunctuation
+            contextTerms: contextTerms,
+            baseHasNativePunctuation: opts.baseModel.hasNativePunctuation,
+            qwenHadContext: !qwenPrompt.isEmpty
         )
         let count = disagreements.choiceCount
         let sentences = disagreements.sentences()
@@ -523,17 +623,18 @@ final class Pipeline {
 
         if count == 0 {
             let joined = Disagreements.join(sentences.map(\.b))
-            let cleaned = TextCleaner.clean(joined, options: opts, lowercasePreservingTerms: termsSnap, replacements: replSnap)
-            return Result(
-                text: cleaned,
-                baseText: rawA,
-                qwenText: rawB,
+            return await finalizeTranscript(
+                rawCandidate: joined,
                 route: "agree",
                 choices: 0,
+                baseText: rawA,
+                qwenText: rawB,
                 baseMs: baseMs,
                 qwenMs: qwenMs,
                 fuseMs: 0,
-                modelSummary: modelSummary
+                modelSummary: modelSummary,
+                options: opts,
+                context: dictationContext
             )
         }
 
@@ -556,10 +657,20 @@ final class Pipeline {
             let vocabulary = Vocabulary.relevant(
                 to: group.map(\.disputedText),
                 personal: personalSnap,
+                context: contextTerms,
                 builtIn: Vocabulary.builtIn
             )
+            let activeCursorCtx = opts.contextAwarenessEnabled ? dictationContext : .empty
             let (fused, ms) = await timed {
-                await self.fuser.fuse(groupA, groupB, draft: groupB, context: previous, vocabulary: vocabulary)
+                await self.fuser.fuse(
+                    groupA,
+                    groupB,
+                    draft: groupB,
+                    context: previous,
+                    cursorContext: activeCursorCtx,
+                    includeCursorProse: promptMode == .full,
+                    vocabulary: vocabulary
+                )
             }
             fuseMs += ms
             if let fused, !fused.isEmpty {
@@ -571,17 +682,179 @@ final class Pipeline {
             index = end
         }
         let joined = Disagreements.join(parts)
-        let cleaned = TextCleaner.clean(joined, options: opts, lowercasePreservingTerms: termsSnap, replacements: replSnap)
-        return Result(
-            text: cleaned,
-            baseText: rawA,
-            qwenText: rawB,
+        return await finalizeTranscript(
+            rawCandidate: joined,
             route: fellBack ? "qwen-fallback" : "fuse",
             choices: count,
+            baseText: rawA,
+            qwenText: rawB,
             baseMs: baseMs,
             qwenMs: qwenMs,
             fuseMs: fuseMs,
-            modelSummary: modelSummary
+            modelSummary: modelSummary,
+            options: opts,
+            context: dictationContext
+        )
+    }
+
+    private func finalizeTranscript(
+        rawCandidate: String,
+        route: String,
+        choices: Int,
+        baseText: String,
+        qwenText: String?,
+        baseMs: Int,
+        qwenMs: Int,
+        fuseMs: Int,
+        modelSummary: String,
+        options opts: TuningOptions,
+        context ctx: DictationContext
+    ) async -> Result {
+        let (personalSnap, termsSnap, spellerSnap, replSnap) = stateLock.withLock {
+            (personal, terms, speller, replacements)
+        }
+        let rawText = rawCandidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        let contextTerms = (opts.contextAwarenessEnabled && !ctx.isSensitiveField) ? ctx.extractedTerms : []
+        let activeContext = (opts.contextAwarenessEnabled && !ctx.isSensitiveField) ? ctx : .empty
+        let vocabForPrompt = Vocabulary.relevant(
+            to: [rawText],
+            personal: personalSnap,
+            context: contextTerms,
+            builtIn: Vocabulary.builtIn
+        )
+
+        // 1. Selection voice commands (when text is selected & instruction matches a rewrite pattern).
+        if opts.postProcessingMode != .off,
+           opts.selectionCommandsEnabled,
+           !activeContext.selectedText.isEmpty,
+           SelectionCommandDetector.looksLikeCommand(rawText, selectedText: activeContext.selectedText)
+        {
+            if let instant = SelectionCommandDetector.tryDeterministicEdit(selected: activeContext.selectedText, instruction: rawText) {
+                return Result(
+                    text: instant,
+                    rawText: rawText,
+                    baseText: baseText,
+                    qwenText: qwenText,
+                    route: "rewrite",
+                    choices: choices,
+                    baseMs: baseMs,
+                    qwenMs: qwenMs,
+                    fuseMs: fuseMs,
+                    cleanupMs: 0,
+                    modelSummary: modelSummary,
+                    contextTermsUsed: contextTerms,
+                    wasSelectionRewrite: true
+                )
+            }
+            if await fuser.isLoaded {
+                let (rewritten, rwMs) = await timed {
+                    await self.fuser.rewriteSelection(
+                        selected: activeContext.selectedText,
+                        instruction: rawText,
+                        cursorContext: activeContext,
+                        vocabulary: vocabForPrompt
+                    )
+                }
+                if let rewritten, !rewritten.isEmpty {
+                    return Result(
+                        text: rewritten,
+                        rawText: rawText,
+                        baseText: baseText,
+                        qwenText: qwenText,
+                        route: "rewrite",
+                        choices: choices,
+                        baseMs: baseMs,
+                        qwenMs: qwenMs,
+                        fuseMs: fuseMs,
+                        cleanupMs: rwMs,
+                        modelSummary: modelSummary,
+                        contextTermsUsed: contextTerms,
+                        wasSelectionRewrite: true
+                    )
+                }
+            }
+        }
+
+        // 2. Verbatim Raw bypass.
+        if opts.postProcessingMode == .off {
+            return Result(
+                text: rawText,
+                rawText: rawText,
+                baseText: baseText,
+                qwenText: qwenText,
+                route: "raw",
+                choices: choices,
+                baseMs: baseMs,
+                qwenMs: qwenMs,
+                fuseMs: fuseMs,
+                cleanupMs: 0,
+                modelSummary: modelSummary,
+                contextTermsUsed: [],
+                wasSelectionRewrite: false
+            )
+        }
+
+        // 3. Deterministic normalization + optional LLM self-correction/context cleanup pass.
+        var working = spellerSnap.normalize(rawText, contextTerms: contextTerms)
+        var cleanupMs = 0
+        let hasSelfCorrection = SelfCorrectionDetector.hasSelfCorrectionCue(rawText)
+        let shouldRunLLM = (opts.postProcessingMode == .alwaysLLM) || hasSelfCorrection
+
+        if shouldRunLLM {
+            if await fuser.isLoaded {
+                let (llmCleaned, ms) = await timed {
+                    await self.fuser.cleanup(
+                        working,
+                        cursorContext: activeContext,
+                        vocabulary: vocabForPrompt,
+                        aggressivePolish: opts.postProcessingMode == .alwaysLLM
+                    )
+                }
+                cleanupMs = ms
+                if let llmCleaned, !llmCleaned.isEmpty {
+                    working = hasSelfCorrection && SelfCorrectionDetector.hasSelfCorrectionCue(llmCleaned)
+                        ? SelfCorrectionDetector.applyDeterministicFallback(llmCleaned)
+                        : llmCleaned
+                } else if hasSelfCorrection {
+                    working = SelfCorrectionDetector.applyDeterministicFallback(working)
+                }
+            } else if hasSelfCorrection {
+                working = SelfCorrectionDetector.applyDeterministicFallback(working)
+            }
+        }
+
+        let cleaned = TextCleaner.clean(
+            working,
+            options: opts,
+            lowercasePreservingTerms: termsSnap + contextTerms,
+            replacements: replSnap
+        )
+        let adapted: String
+        if !activeContext.beforeCursor.isEmpty || !activeContext.afterCursor.isEmpty {
+            adapted = TextCleaner.adaptToCursorContext(
+                cleaned,
+                beforeCursor: activeContext.beforeCursor,
+                afterCursor: activeContext.afterCursor,
+                preservedTerms: termsSnap + contextTerms
+            )
+        } else {
+            adapted = cleaned
+        }
+
+        return Result(
+            text: adapted,
+            rawText: rawText,
+            baseText: baseText,
+            qwenText: qwenText,
+            route: route,
+            choices: choices,
+            baseMs: baseMs,
+            qwenMs: qwenMs,
+            fuseMs: fuseMs,
+            cleanupMs: cleanupMs,
+            modelSummary: modelSummary,
+            contextTermsUsed: contextTerms,
+            wasSelectionRewrite: false
         )
     }
 

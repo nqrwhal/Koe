@@ -100,6 +100,9 @@ actor Transcriber {
             .filter { $0.count >= 3 && !$0.contains("/") })).sorted()
         guard !usable.isEmpty else { return }
 
+        let vocabTerms = usable.filter { $0.count >= 4 }.map { CustomVocabularyTerm(text: $0, weight: 8.0) }
+        guard !vocabTerms.isEmpty else { return }
+
         let key = "\(backend.rawValue)|" + usable.joined(separator: "\u{1F}")
         if key == configuredVocabKey { return }
 
@@ -108,8 +111,6 @@ actor Transcriber {
                 ctcModels = try await CtcModels.downloadAndLoad(variant: .ctc110m)
             }
             guard let ctcModels else { return }
-            let vocabTerms = usable.filter { $0.count >= 4 }.map { CustomVocabularyTerm(text: $0, weight: 8.0) }
-            guard !vocabTerms.isEmpty else { return }
             let context = CustomVocabularyContext(terms: vocabTerms, minSimilarity: 0.68, minTermLength: 4)
             if let streamingUnified {
                 try await streamingUnified.configureVocabularyBoosting(vocabulary: context, ctcModels: ctcModels)

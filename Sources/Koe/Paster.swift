@@ -3,8 +3,8 @@ import ApplicationServices
 
 /// Types text into the focused app by pasting it, then puts the user's clipboard back.
 enum Paster {
-    static func paste(_ text: String, spacing: SpacingMode = .smart) {
-        let prepared = prepareText(text, spacing: spacing)
+    static func paste(_ text: String, spacing: SpacingMode = .smart, context: DictationContext? = nil) {
+        let prepared = prepareText(text, spacing: spacing, context: context)
         guard !prepared.isEmpty else { return }
 
         let pasteboard = NSPasteboard.general
@@ -36,7 +36,7 @@ enum Paster {
         }
     }
 
-    static func prepareText(_ text: String, spacing: SpacingMode) -> String {
+    static func prepareText(_ text: String, spacing: SpacingMode, context: DictationContext? = nil) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
 
@@ -46,11 +46,31 @@ enum Paster {
         case .trailingSpace:
             return trimmed + " "
         case .smart:
-            if let charBefore = characterBeforeCursor() {
-                if let c = charBefore, !c.isWhitespace, !"([{\"'/`\n\r".contains(c) {
-                    return " " + trimmed
+            let charBefore: Character??
+            let charAfter: Character?
+            if let context, !context.isSensitiveField,
+               (!context.beforeCursor.isEmpty || !context.afterCursor.isEmpty || !context.selectedText.isEmpty)
+            {
+                charBefore = .some(context.beforeCursor.last)
+                charAfter = context.selectedText.isEmpty ? context.afterCursor.first : nil
+            } else {
+                charBefore = characterBeforeCursor()
+                charAfter = nil
+            }
+
+            if let charBefore {
+                var result = trimmed
+                if let c = charBefore, !c.isWhitespace, !"([{\"'/`\n\r".contains(c),
+                   let first = result.first, !".,?!;:)]}".contains(first)
+                {
+                    result = " " + result
                 }
-                return trimmed
+                if let after = charAfter, !after.isWhitespace, !")]}\"'.,?!;:".contains(after),
+                   let last = result.last, !"-/".contains(last)
+                {
+                    result += " "
+                }
+                return result
             }
             // Target app doesn't expose AX text range (e.g. some terminals/Electron views):
             // fall back to trailing space so consecutive dictations don't run together.

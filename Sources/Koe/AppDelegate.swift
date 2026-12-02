@@ -56,6 +56,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let statusLine = NSMenuItem(title: "Starting…", action: nil, keyEquivalent: "")
     private let pasteLastItem = NSMenuItem(title: "Paste Last Dictation", action: #selector(pasteLast), keyEquivalent: "")
+    private let pasteLastRawItem = NSMenuItem(title: "Paste Last Verbatim (Raw)", action: #selector(pasteLastRaw), keyEquivalent: "")
     private let recentMenu = NSMenu(title: "Recent Dictations")
     private let hybridModeItem = NSMenuItem(title: "Mode: Balanced Hybrid (~2.4 GB)", action: #selector(selectHybridMode), keyEquivalent: "")
     private let aneModeItem = NSMenuItem(title: "Mode: ANE Solo (~60 MB)", action: #selector(selectANEMode), keyEquivalent: "")
@@ -81,6 +82,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var captureRelay: CaptureRelay?
     private var startLiveTask: Task<Void, Never>?
     private var finishTailTask: Task<Void, Never>?
+    private var captureContextTask: Task<DictationContext, Never>?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMainMenu()
@@ -168,15 +170,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         recording = true
         let opts = settings.snapshot()
+        let frontName = NSWorkspace.shared.frontmostApplication?.localizedName
+        let recentTexts = Array(
+            history.entries
+                .filter { Date().timeIntervalSince($0.timestamp) <= 600 && (frontName == nil || $0.appName == frontName) }
+                .prefix(3)
+                .map(\.text)
+        )
+        let contextTask: Task<DictationContext, Never>
+        if opts.contextAwarenessEnabled {
+            let includeScreen = opts.screenContextEnabled
+            contextTask = Task.detached(priority: .userInitiated) {
+                ContextCapture.capture(recentDictations: recentTexts, includeScreenContext: includeScreen)
+            }
+        } else {
+            contextTask = Task { .empty }
+        }
+        captureContextTask = contextTask
+
         startLiveTask = Task { [weak self] in
             guard let self else { return }
-            if let session = await self.pipeline.startLive(options: opts) {
+            let ctx = await Self.boundedContext(from: contextTask, timeoutMs: 60)
+            await MainActor.run {
+                self.settingsWindow?.updateLastContext(ctx)
+            }
+            if let session = await self.pipeline.startLive(options: opts, context: ctx) {
                 relay.attach(session)
             }
         }
         pipeline.wakeGPU()
         setIcon(.recording)
         hud.show(.listening)
+    }
+
+    private static func boundedContext(from task: Task<DictationContext, Never>, timeoutMs: Int) async -> DictationContext {
+        await withTaskGroup(of: DictationContext?.self) { group in
+            group.addTask { await task.value }
+            group.addTask {
+                try? await Task.sleep(for: .milliseconds(timeoutMs))
+                return nil
+            }
+            if let first = await group.next(), let ctx = first {
+                group.cancelAll()
+                return ctx
+            }
+            group.cancelAll()
+            return .empty
+        }
     }
 
     private func finishRecording() {
@@ -207,17 +247,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let rate = self.recorder.sampleRate
             let relay = self.captureRelay
             let liveStart = self.startLiveTask
+            let ctxTask = self.captureContextTask
             self.captureRelay = nil
             self.startLiveTask = nil
+            self.captureContextTask = nil
             self.recording = false
             self.setIcon(self.ready ? .idle : .loading)
 
             do {
                 await self.modelLoad?.value
                 _ = await liveStart?.value
+                let ctx = await Self.boundedContext(from: ctxTask ?? Task { .empty }, timeoutMs: 20)
+                self.settingsWindow?.updateLastContext(ctx)
                 let session = relay?.cancel()
 
                 let text: String
+                let rawText: String
                 let baseText: String
                 let qwenText: String?
                 let route: String
@@ -227,10 +272,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let segments: Int
                 let modelSummary: String
                 let tailMs: Int
+                let wasSelectionRewrite: Bool
+                let contextTermsUsed: [String]
 
                 if let session {
                     let outcome = try await session.finish(samples)
                     text = outcome.text
+                    let rawParts = outcome.segments.map(\.rawText).filter { !$0.isEmpty }
+                    rawText = rawParts.isEmpty ? outcome.text : rawParts.joined(separator: " ")
                     baseText = outcome.segments.map(\.baseText).joined(separator: " ")
                     let qParts = outcome.segments.compactMap(\.qwenText).filter { !$0.isEmpty }
                     qwenText = qParts.isEmpty ? nil : qParts.joined(separator: " ")
@@ -241,9 +290,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     segments = outcome.segments.count
                     modelSummary = outcome.segments.last?.modelSummary ?? opts.baseModel.shortName
                     tailMs = outcome.tailMs
+                    wasSelectionRewrite = outcome.segments.count == 1 && (outcome.segments.first?.wasSelectionRewrite ?? false)
+                    contextTermsUsed = Array(Set(outcome.segments.flatMap(\.contextTermsUsed))).sorted()
                 } else {
-                    let r = try await self.pipeline.transcribe(samples, options: opts)
+                    let r = try await self.pipeline.transcribe(samples, dictationContext: ctx, options: opts)
                     text = r.text
+                    rawText = r.rawText
                     baseText = r.baseText
                     qwenText = r.qwenText
                     route = r.route
@@ -253,17 +305,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     segments = 1
                     modelSummary = r.modelSummary
                     tailMs = Int(Date().timeIntervalSince(released) * 1000)
+                    wasSelectionRewrite = r.wasSelectionRewrite
+                    contextTermsUsed = r.contextTermsUsed
                 }
 
                 let audioFile = Recordings.save(samples, sampleRate: rate, transcript: text)
                 self.hud.hide()
                 guard !text.isEmpty else { return }
 
-                Paster.paste(text, spacing: opts.spacingMode)
+                let pasteSpacing: SpacingMode = wasSelectionRewrite ? .none : opts.spacingMode
+                Paster.paste(text, spacing: pasteSpacing, context: opts.contextAwarenessEnabled ? ctx : nil)
 
                 let audioSeconds = Double(samples.count) / rate
                 let entry = HistoryEntry(
                     text: text,
+                    rawText: rawText,
                     baseText: baseText,
                     qwenText: qwenText,
                     route: route,
@@ -274,7 +330,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     fuseMs: fuseMs,
                     segments: segments,
                     modelSummary: modelSummary,
-                    audioFilename: audioFile
+                    audioFilename: audioFile,
+                    appName: ctx.appName,
+                    contextTerms: contextTermsUsed.isEmpty ? nil : contextTermsUsed,
+                    selectedText: ctx.selectedText.isEmpty ? nil : ctx.selectedText,
+                    wasContextUsed: opts.contextAwarenessEnabled && ctx.hasAnyTextContext
                 )
                 self.history.append(entry)
 
@@ -291,6 +351,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard recording else { return }
         finishTailTask?.cancel()
         finishTailTask = nil
+        captureContextTask?.cancel()
+        captureContextTask = nil
         _ = recorder.stop()
         let relay = captureRelay
         let liveStart = startLiveTask
@@ -489,7 +551,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
 
         pasteLastItem.target = self
+        pasteLastRawItem.target = self
         menu.addItem(pasteLastItem)
+        menu.addItem(pasteLastRawItem)
 
         let recentItem = NSMenuItem(title: "Recent Dictations", action: nil, keyEquivalent: "")
         recentItem.submenu = recentMenu
@@ -526,9 +590,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let keyText = settings.pasteLastShortcut.map { " (\($0.displayName))" } ?? ""
             pasteLastItem.title = "Paste Last\(keyText): \(preview)"
             pasteLastItem.isEnabled = true
+
+            if let raw = latest.rawText?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                let rawPreview = raw.count > 40 ? raw.prefix(40) + "…" : raw
+                pasteLastRawItem.title = "Paste Last Verbatim: \(rawPreview)"
+                pasteLastRawItem.isEnabled = true
+            } else {
+                pasteLastRawItem.title = "Paste Last Verbatim (Raw)"
+                pasteLastRawItem.isEnabled = false
+            }
         } else {
             pasteLastItem.title = "Nothing dictated yet"
             pasteLastItem.isEnabled = false
+            pasteLastRawItem.title = "Paste Last Verbatim (Raw)"
+            pasteLastRawItem.isEnabled = false
         }
 
         recentMenu.removeAllItems()
@@ -576,6 +651,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func pasteLast() {
         guard let latest = history.entries.first else { return }
         Paster.paste(latest.text, spacing: settings.spacingMode)
+    }
+
+    @objc private func pasteLastRaw() {
+        guard let raw = history.entries.first?.rawText?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return }
+        Paster.paste(raw, spacing: settings.spacingMode)
     }
 
     @objc private func copyHistoryEntry(_ sender: NSMenuItem) {

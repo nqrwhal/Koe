@@ -10,22 +10,43 @@ Koe is built for technical dictation: it gets jargon (`OIDC`, `kubectl`, `gRPC`)
 
 ### Two operating modes
 
-- **Balanced Hybrid (default, ~2.4 GB peak footprint / ~1.8 GB RSS):** Runs [Parakeet Unified 0.6B](https://github.com/FluidInference/FluidAudio) (streaming `int8` RNNT on the Neural Engine) in parallel with [Qwen3-ASR 0.6B](https://github.com/Blaizzy/mlx-audio-swift) (4-bit on GPU). Everyday agreements paste straight away without invoking the LLM; spelled-out acronyms (`"J W T"` → `JWT`), exact jargon casings (`"github"` → `GitHub`, `"next js"` → `Next.js`), hyphenated compounds, and numbers spoken vs written as digits (`"twenty thirty-two"` / `2032`) reconcile deterministically first. Disagreements on technical terms, casing, or punctuation are settled sentence-by-sentence by [Qwen3 1.7B](https://github.com/ml-explore/mlx-swift-lm) (4-bit, non-thinking KV-prefilled prompting with lookup decoding), restricted strictly to the spans where the recognizers differ so agreed words are never dropped or rewritten. After configurable inactivity (default 10 min), GPU models unload automatically back down to ~60 MB and reload on the next key press.
-  - Other selectable fusers in Settings: **Ultra-Light Hybrid** (**Qwen3 0.6B** / **Qwen3.5 0.8B**, ~2.2 GB peak footprint) and **Gemma 4 E2B** / **Gemma 4 E4B**.
-- **ANE Solo (~60 MB RAM, ~30–150 ms latency):** Continuous Neural Engine streaming on **Parakeet Unified 0.6B** with zero GPU memory. Optional **Parakeet CTC 110M** personal-vocabulary boosting (+106 MB on disk, still 0.06 GB peak footprint) biases recognition toward your custom terms. (Also supports **Parakeet Unified 0.6B 15s Batch** and legacy **Bark 3.0 Clean**.)
+- **Balanced Hybrid (default, ~2.1–2.4 GB peak footprint / ~1.8 GB MLX):** Runs [Parakeet Unified 0.6B](https://github.com/FluidInference/FluidAudio) (streaming `int8` RNNT on the Neural Engine) in parallel with [Qwen3-ASR 0.6B](https://github.com/Blaizzy/mlx-audio-swift) (selectable **4-bit** default or **8-bit** for higher noisy accuracy). Everyday agreements paste straight away without invoking the LLM; spelled-out acronyms (`"J W T"` → `JWT`), exact jargon casings (`"github"` → `GitHub`, `"next js"` → `Next.js`), hyphenated compounds, and numbers spoken vs written as digits (`"twenty thirty-two"` / `2032`) reconcile deterministically first. Disagreements on technical terms, phonetic homophones (`"image"` ↔ `Immich`), grammar minimal pairs, or punctuation are settled sentence-by-sentence by [Qwen3 1.7B](https://github.com/ml-explore/mlx-swift-lm) (4-bit, non-thinking KV-prefilled prompting with lookup decoding), restricted strictly to the spans where the recognizers differ so agreed words are never dropped or rewritten. After configurable inactivity (default 10 min), GPU models unload automatically back down to ~60 MB and reload on the next key press.
+  - Other selectable fusers in Settings: **Ultra-Light Hybrid** (**Qwen3 0.6B** / **Qwen3.5 0.8B**, ~1.5–1.6 GB peak footprint) and **Gemma 4 E2B** / **Gemma 4 E4B**.
+- **ANE Solo (~60 MB RAM, ~30–150 ms latency):** Continuous Neural Engine streaming on **Parakeet Unified 0.6B** with zero GPU memory. Optional **Parakeet CTC 110M** personal-vocabulary & active-screen boosting (+106 MB on disk) biases recognition toward custom and on-screen domain terms. (Also supports **Parakeet Unified 0.6B 15s Batch** and legacy **Bark 3.0 Clean**.)
 
-### Natural punctuation & cleanup
+### Context awareness, cleanup & guardrails (v0.6.0)
+
+- **Fast fail-open cursor & screen context:** At key press (off the main thread, 60 ms cap so audio capture never stalls), reads bounded text before/after the cursor and any active selection via macOS Accessibility (with `AXManualAccessibility` + `AXEnhancedUserInterface` and focused-ancestor traversal for Chrome, Antigravity, VS Code, Cursor, and Electron apps), extracting domain identifiers, filenames, and acronyms (`fetchUserProfile`, `ContextCapture.swift`, `ROCm`). Automatically skips password managers (`1Password`, `Passwords`, etc.), `AXSecureTextField` / credential fields, and secret patterns (`sk-`, `ghp_`, `AKIA`).
+- **Context-biased STT + semantic homophones:** Feeds ranked technical terms (`Terms Only` default, or `Full` surrounding prose + terms) into `Qwen3-ASR` (and dynamic CTC boosting in ANE Solo), resolves spoken multi-word identifiers and phonetic near-misses (`"imich"` → `Immich`), and arbitrates literal English words vs on-screen tools (`"backup system using Immich"` vs `"screenshot image"`) with anti-hallucination leak guards.
+- **Natural punctuation, self-corrections & selection rewrites:** Heals pause-induced mid-sentence periods (`"flow. and"` → `"flow and"`, `"I want to. Be"` → `"I want to be"`), strips orphaned filler commas (`"now, um, seeing"` → `"now seeing"`) without collapsing sentence breaks, drops abandoned phrases on self-corrections (`"Wednesday, scratch that, Friday"` → `"Friday"`), matches surrounding cursor casing/SQL continuations, and treats spoken instructions over selected text (`"Make this more concise"`, `"Rename user ID to account ID"`) as targeted rewrites.
+- **Verbatim raw revert:** Every dictation stores its unedited raw transcript alongside the processed output; switch between **Processed** / **Raw (Verbatim)** or trigger **Paste Last Verbatim (Raw)** in the menu bar and History Inspector.
+
+### Natural punctuation & cleanup (core rules)
 
 - **No mid-thought truncation:** ANE Solo streams continuously into Parakeet Unified's stateful encoder with zero pause cuts. Hybrid mode uses conservative Silero VAD segmentation (`>= 1.5 s` silence after `>= 10 s` of speech by default, or **Whole Dictation** to disable pause cuts under 30 s) and heals pause seams using syntactic rules plus boundary continuation checks.
-- **Deterministic cleanup:** Repairs intra-word ASR glitches (`"tuning,s"` → `"tunings,"`), drops rogue mid-sentence periods and hesitation commas (`"to. Be"`, `"on device, dictation"`), fixes lowercase after sentence breaks (`". if"` → `". If"`) without mangling dotfiles (`.env`), paths, or dotted tech names (`Next.js`), strips fillers (`um`, `uh`, `erm`) and immediate stutters (`"the the"`), and applies customizable spoken → written **Word Replacements** (`~/Library/Application Support/Koe/replacements.json`, e.g. `"dot env"` → `".env"`).
+- **Deterministic cleanup:** Repairs intra-word ASR glitches (`"tuning,s"` → `"tunings"`), drops rogue mid-sentence periods and hesitation commas (`"to. Be"`, `"on device, dictation"`), fixes lowercase after sentence breaks (`". if"` → `". If"`) without mangling dotfiles (`.env`), paths, or dotted tech names (`Next.js`), strips fillers (`um`, `uh`, `ah`, `erm`) and immediate stutters (`"the the"`), and applies customizable spoken → written **Word Replacements** (`~/Library/Application Support/Koe/replacements.json`, e.g. `"dot env"` → `".env"`).
 - **Built-in & personal vocabulary:** Developer and AI terms are built in and used only where recognizers disagree, so ordinary words aren't rewritten into product names. Add your own terms in `~/Library/Application Support/Koe/vocabulary.txt` (`"whisper flow"` → `"Wispr Flow"`), applied even when both recognizers agree.
 
 ## Settings, shortcuts & inspector (`⌘,`)
 
 - **Shortcuts & capture:** Custom shortcut recorder supporting Hold to Talk, Tap to Toggle, or Double-Tap Lock for hands-free dictation, `Esc` to cancel, and **Paste Last Dictation** (`⌥⇧V` by default). Includes a microphone selector and warm-mic pre-roll timer (`Off`, `1`, `3`, or `5` min; 3 min default with 0.3 s rolling pre-roll).
-- **Models & memory:** Live process footprint and MLX GPU memory monitor, manual **Unload GPU** button, 1-click presets, and background model switching with download progress.
-- **Tuning & vocabulary:** Sliders for **Key-Release Tail** (`220 ms` default with adaptive trailing-speech extension so final syllables aren't clipped) and segment/pause thresholds, cleanup toggles, **Smart Context Spacing** (reads the character before the cursor via Accessibility), a live cleanup preview sandbox, and live-reloading **Personal Vocabulary** and **Word Replacements** editors.
-- **History & Pipeline Diff Inspector:** Searchable local history (`~/Library/Application Support/Koe/history.json`) with route badges (`ane-solo`, `agree`, `fuse`), per-stage latencies, `Base ANE → Final` and `Qwen3-ASR → Final` word diffs, WAV playback (when recording saving is enabled), and 1-click add to vocabulary.
+- **Models & memory:** Live process footprint and MLX GPU memory monitor, manual **Unload GPU** button, 1-click presets, **Qwen3-ASR 4-bit / 8-bit** selector, and background model switching with download progress.
+- **Tuning & vocabulary:** Sliders for **Key-Release Tail** (`220 ms` default with adaptive trailing-speech extension so final syllables aren't clipped) and segment/pause thresholds, Context & Post-Processing controls (`Off` / `Auto` / `Always Polish`, `Terms Only` / `Full` prompt, live context summary & extracted term chips), cleanup toggles, **Smart Context Spacing** (`beforeCursor`/`afterCursor`), a live cleanup preview sandbox, and live-reloading **Personal Vocabulary** and **Word Replacements** editors.
+- **History & Pipeline Diff Inspector:** Searchable local history (`~/Library/Application Support/Koe/history.json`) with route badges (`ane-solo`, `agree`, `fuse`, `rewrite`), per-stage latencies, **Processed / Raw (Verbatim)** toggle + **Paste Raw**, `Selected → Rewritten`, `Raw → Final`, `Base ANE → Final`, and `Qwen3-ASR → Final` diffs, WAV playback (when recording saving is enabled), and 1-click add to vocabulary.
+
+## Benchmarks (v0.6.0)
+
+Measured across a 120-case incremental ablation suite (`python3 bench/context_bench.py --ablation`, full results in `bench/results/ablation_eval.json`) covering: 30 real human SWE clips from `danielrosehill/Tech-Sentences-For-ASR-Training` (Clean + 15 dB office/typing noise), 26 homophone & negative-control pairs, 8 cleanup/self-correction cases, 6 guardrails, 6 live recordings, and 14 cursor-prose & semantic scenarios:
+
+| Stage | Configuration | Clean SWE WER | 15 dB SWE WER | Homophones (Pos / Neg) | Cleanup | Guardrails | Live Clips | Cursor Scenarios | Median Wait | Peak RAM |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `S0_baseline` | `0.6b-4bit` + `1.7B`, context off, post off | 4.69% | 4.57% | 2/20 · 6/6 | 0/8 | 2/6 | 3/6 | 6/14 | 611.5 ms | 2,106 MB |
+| `S1_cleanup` | `0.6b-4bit` + `1.7B`, context off, `auto` | 4.97% | 4.78% | 2/20 · 6/6 | 3/8 | 2/6 | 4/6 | 6/14 | 633.0 ms | 2,105 MB |
+| **`S2_terms` (default)** | **`0.6b-4bit` + `1.7B`, `terms`, `auto`** | **3.88%** | **4.18%** | **17/20 · 6/6** | **8/8** | **6/6** | 4/6 | **10/14** | 707.5 ms | 2,108 MB |
+| `S3_full_cursor` | `0.6b-4bit` + `1.7B`, `full`, `auto` | 3.81% | 4.25% | 16/20 · 6/6 | 7/8 | 6/6 | 4/6 | 10/14 | 714.5 ms | 2,102 MB |
+| **`S4b_terms_8bit`** | **`0.6b-8bit` + `1.7B`, `terms`, `auto`** | **3.40%** | **3.84%** | **18/20 · 6/6** | 6/8 | **6/6** | **5/6** | **11/14** | 788.0 ms | 2,377 MB |
+| `S5_fuser_0.8b` | `0.6b-4bit` + `Qwen3.5 0.8B`, `full`, `auto` | 7.21% | 7.32% | 15/20 · 6/6 | 5/8 | 5/6 | 3/6 | 11/14 | 724.0 ms | 1,617 MB |
+| `S6_fuser_0.6b` | `0.6b-4bit` + `Qwen3 0.6B`, `full`, `auto` | 7.06% | 6.80% | 16/20 · 6/6 | 6/8 | 5/6 | 5/6 | 11/14 | 795.5 ms | 1,501 MB |
 
 ## Benchmarks (v0.5)
 
@@ -122,9 +143,10 @@ This installs the latest release into `/Applications` (or `~/Applications`), dow
 
 Installer environment variables:
 
-- `KOE_VERSION` — install a specific release tag (e.g. `0.5` or `v0.5`); defaults to latest
+- `KOE_VERSION` — install a specific release tag (e.g. `0.6.0` or `v0.6.0`); defaults to latest
 - `KOE_INSTALL_DIR` — install somewhere other than `/Applications` or `~/Applications` (does not launch)
 - `KOE_ANE_ONLY=1` — download only Neural Engine models (~715 MB) and start in **ANE Solo** mode
+- `KOE_QWEN_ASR` — choose the Hybrid second-pass recognizer precision (`0.6b-4bit` default, or `0.6b-8bit` for higher noisy SWE accuracy)
 - `KOE_SKIP_MODELS=1` — skip model downloads during install (Koe downloads active models on first launch)
 - `KOE_FUSER` — pre-download a different fuser model (`qwen3-0.6b`, `qwen3.5-0.8b`, `qwen3-1.7b`, `gemma4-e2b`, `gemma4-e4b`)
 
@@ -148,10 +170,13 @@ Requires Xcode with the Metal Toolchain (`xcodebuild -downloadComponent MetalToo
 CLI tools on the built binary (`~/Applications/Koe.app/Contents/MacOS/Koe`):
 
 ```sh
-Koe --self-test   # deterministic checks for TextCleaner, Disagreements, Vocabulary, KeyBinding, Paster, HistoryStore
+Koe --self-test      # 21 deterministic suites for TextCleaner, Disagreements, Vocabulary, ContextCapture, HistoryStore
+Koe --bench-ax       # measure live Accessibility capture latency & extracted context in the frontmost app
 Koe --eval [--mode ane-solo|hybrid] [--base unified-stream|unified-batch|bark] \
     [--fuser qwen3-0.6b|qwen3.5-0.8b|qwen3-1.7b|gemma4-e2b|gemma4-e4b] \
+    [--qwen-asr 0.6b-4bit|0.6b-8bit] [--context-mode off|terms|full] \
     [--no-ctc] [--whole] [--no-clean] file.wav …
+Koe --eval-manifest manifest.jsonl [same flags]   # batch evaluation with cursor/screen context & text-only cleanup
 ```
 
-`Koe --eval` runs the pipeline on 16 kHz recordings and prints JSON lines with transcripts, routes, timings, and memory footprint (`bench/eval_recordings.py` reproduces the v0.5 stack evaluation; `bench/run.sh` reproduces the v0.4 Open ASR Leaderboard rows).
+`Koe --eval` runs the pipeline on 16 kHz recordings and prints JSON lines with transcripts, routes, timings, and memory footprint (`bench/context_bench.py --ablation` reproduces the v0.6.0 context & noisy SWE suite; `bench/eval_recordings.py` reproduces v0.5; `bench/run.sh` reproduces v0.4 Open ASR Leaderboard rows).

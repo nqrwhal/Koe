@@ -4,6 +4,7 @@ struct HistoryEntry: Codable, Identifiable, Equatable {
     let id: UUID
     let timestamp: Date
     let text: String
+    let rawText: String?
     let baseText: String
     let qwenText: String?
     let route: String
@@ -15,11 +16,16 @@ struct HistoryEntry: Codable, Identifiable, Equatable {
     let segments: Int
     let modelSummary: String
     let audioFilename: String?
+    let appName: String?
+    let contextTerms: [String]?
+    let selectedText: String?
+    let wasContextUsed: Bool?
 
     init(
         id: UUID = UUID(),
         timestamp: Date = Date(),
         text: String,
+        rawText: String? = nil,
         baseText: String,
         qwenText: String?,
         route: String,
@@ -30,11 +36,16 @@ struct HistoryEntry: Codable, Identifiable, Equatable {
         fuseMs: Int,
         segments: Int,
         modelSummary: String,
-        audioFilename: String? = nil
+        audioFilename: String? = nil,
+        appName: String? = nil,
+        contextTerms: [String]? = nil,
+        selectedText: String? = nil,
+        wasContextUsed: Bool? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
         self.text = text
+        self.rawText = rawText
         self.baseText = baseText
         self.qwenText = qwenText
         self.route = route
@@ -46,6 +57,10 @@ struct HistoryEntry: Codable, Identifiable, Equatable {
         self.segments = segments
         self.modelSummary = modelSummary
         self.audioFilename = audioFilename
+        self.appName = appName
+        self.contextTerms = contextTerms
+        self.selectedText = selectedText
+        self.wasContextUsed = wasContextUsed
     }
 }
 

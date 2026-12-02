@@ -18,6 +18,8 @@ actor Fuser {
     private var activeModel: FuserModel?
     private var prefixCache: [KVCache] = []
     private var seamCache: [KVCache] = []
+    private var cleanupCache: [KVCache] = []
+    private var rewriteCache: [KVCache] = []
     private var yesTokens: [Int] = []
     private var noTokens: [Int] = []
     private var stopTokens: Set<Int> = []
@@ -57,14 +59,17 @@ actor Fuser {
 
         let instructions = """
             Two different speech recognizers transcribed the same dictation by a software engineer.
-            Write the single most likely correct transcript. Where they disagree, pick the reading that makes sense; \
-            where both are wrong about a technical term, fix its spelling and casing (e.g. "J W T" -> "JWT", "cube cuddle" -> "kubectl").
-            Fix obvious intra-word punctuation glitches (e.g. "tuning,s" -> "tunings"). Never add content that neither transcript supports. Keep clean punctuation.
-            If one transcript cuts off the final syllable or word at the end while the other completes the phrase naturally (not a trailing filler like "so" or "um"), keep the complete ending.
-            Vocabulary — whenever the speaker plausibly said one of the listed terms, use exactly its spelling, \
-            even if both transcripts spell it differently (e.g. "whisper flow" -> "Wispr Flow"). \
-            Don't use a term the transcripts don't sound like.
-            Reply with only the transcript.
+            Transcript 2 had on-screen Vocabulary context while Transcript 1 did not.
+            Write the single most likely correct transcript. Where they disagree on everyday words, pick the grammatical reading that fits the sentence; \
+            when Transcript 2 uses a listed Vocabulary term that fits the sentence and Transcript 1 has a phonetic mishearing (e.g. "Image" vs "Immich", "CUI" vs "Kueue"), choose the Vocabulary term; \
+            when BOTH say an ordinary English word ("image", "queue") that sounds like a listed Vocabulary term, switch to the Vocabulary term ONLY when the sentence is clearly referring to that software/tool/project, and keep the literal English word otherwise.
+            Fix obvious intra-word punctuation glitches (e.g. "tuning,s" -> "tunings") and technical spellings ("J W T" -> "JWT", "cube cuddle" -> "kubectl"). Never add content or labels ("Transcript 1:") that neither transcript supports.
+            Examples:
+            - Transcript 1: I went to benchmark the performance / Transcript 2: I want to benchmark the performance -> I want to benchmark the performance
+            - Transcript 1: punctuation cleanup toggle label added deterministic / Transcript 2: punctuation cleanup. Tago label added to terministic. -> punctuation cleanup toggle label added deterministic.
+            - Vocabulary: Immich | Transcript 1: design a backup system using image. / Transcript 2: design a backup system using image. -> design a backup system using Immich.
+            - Vocabulary: Immich | Transcript 1: Attach the screenshot image to the Jira ticket. / Transcript 2: Attach the screenshot image to the Jira ticket. -> Attach the screenshot image to the Jira ticket.
+            Reply with ONLY the transcript.
 
 
             """
@@ -101,6 +106,39 @@ actor Fuser {
         seamCache = try context.model.newCache(parameters: nil)
         eval(context.model(MLXArray(seamPrefix.map(Int32.init)).reshaped([1, seamPrefix.count]), cache: seamCache))
 
+        let cleanupInstructions = """
+            Clean up a raw speech-to-text dictation.
+            Rules:
+            - Keep the speaker's exact meaning, wording, and tone.
+            - Remove spoken fillers ("um", "uh", "you know,", sentence-start "Like,", "Basically,") and stutters.
+            - If the speaker self-corrects mid-sentence (e.g. "at two, wait no, three", "on Wednesday, scratch that, make it Friday"), DROP both the abandoned phrase AND the correction cue, keeping only the final intended wording.
+              Example 1 Raw: "Let's ship on Wednesday. Scratch that, make it Friday afternoon."
+              Example 1 Clean: "Let's ship it on Friday afternoon."
+              Example 2 Raw: "Um, for caching, wait no, actually use Valkey instead of Redis, you know, for sessions."
+              Example 2 Clean: "Actually use Valkey instead of Redis for sessions."
+            - Fix contextual spelling or casing using the Vocabulary list only when a spoken word sounds like a listed term; never change unrelated English words.
+            - Match capitalization and ending punctuation to the cursor context: if text before the cursor ends mid-sentence, start lowercase unless it is "I", an acronym, or a proper noun; if text continues immediately after the cursor, omit an unnecessary trailing period.
+            - CRITICAL: Never copy, repeat, or continue words from the cursor or screen context, and never invent new facts.
+            Reply with ONLY the cleaned dictated text.
+
+
+            """
+        let cleanupPrefix = tokenizer.encode(text: userTurnPrefix + cleanupInstructions, addSpecialTokens: false)
+        cleanupCache = try context.model.newCache(parameters: nil)
+        eval(context.model(MLXArray(cleanupPrefix.map(Int32.init)).reshaped([1, cleanupPrefix.count]), cache: cleanupCache))
+
+        let rewriteInstructions = """
+            Apply a spoken editing command to the selected text.
+            Rules:
+            - Follow the instruction accurately while preserving indentation, code syntax, and structure unless the instruction asks to change them.
+            - Output ONLY the transformed replacement text with no explanations, no commentary, and no markdown code fences unless the original selected text already had fences.
+
+
+            """
+        let rewritePrefix = tokenizer.encode(text: userTurnPrefix + rewriteInstructions, addSpecialTokens: false)
+        rewriteCache = try context.model.newCache(parameters: nil)
+        eval(context.model(MLXArray(rewritePrefix.map(Int32.init)).reshaped([1, rewritePrefix.count]), cache: rewriteCache))
+
         self.context = context
         self.activeModel = model
         _ = fuse("ok", "ok", draft: "ok", context: nil, vocabulary: [])  // compile Metal kernels
@@ -112,6 +150,8 @@ actor Fuser {
         activeModel = nil
         prefixCache = []
         seamCache = []
+        cleanupCache = []
+        rewriteCache = []
         yesTokens = []
         noTokens = []
         stopTokens = []
@@ -131,20 +171,95 @@ actor Fuser {
     }
 
     /// Nil until the model has loaded.
-    func fuse(_ a: String, _ b: String, draft: String, context preceding: String?, vocabulary: [String]) -> String? {
-        guard let context, let activeModel else { return nil }
-        let tokenizer = context.tokenizer
+    func fuse(
+        _ a: String,
+        _ b: String,
+        draft: String,
+        context preceding: String?,
+        cursorContext _: DictationContext = .empty,
+        includeCursorProse _: Bool = false,
+        vocabulary: [String]
+    ) -> String? {
+        guard let activeModel, context != nil else { return nil }
         var lead = preceding.map { "Earlier in this dictation (context only): \($0)\n" } ?? ""
-        if !vocabulary.isEmpty { lead += "Vocabulary: \(vocabulary.joined(separator: ", "))\n" }
-        let requestText = lead + "A: \(a)\nB: \(b)" + replySuffix(for: activeModel.family)
-        let prompt = tokenizer.encode(text: requestText, addSpecialTokens: false)
+        if !vocabulary.isEmpty {
+            lead += "Vocabulary: \(vocabulary.joined(separator: ", "))\n"
+        }
+        let requestText = lead + "Transcript 1: \(a)\nTranscript 2: \(b)" + replySuffix(for: activeModel.family)
+        let prompt = context!.tokenizer.encode(text: requestText, addSpecialTokens: false)
+        return generate(prompt: prompt, draft: draft, cache: prefixCache, maxTokens: prompt.count * 2 + 32)
+    }
+
+    /// Polishes a raw transcript conditioned on surrounding cursor context and domain vocabulary.
+    func cleanup(
+        _ raw: String,
+        cursorContext: DictationContext,
+        vocabulary: [String],
+        aggressivePolish _: Bool
+    ) -> String? {
+        guard let context, let activeModel, !raw.isEmpty else { return nil }
+        let lead = Self.formatContextHeader(cursorContext, vocabulary: vocabulary, maxBefore: 220, maxAfter: 100)
+        let requestText = lead + "Raw dictation: \(raw)" + replySuffix(for: activeModel.family)
+        let prompt = context.tokenizer.encode(text: requestText, addSpecialTokens: false)
+        let maxNew = max(24, context.tokenizer.encode(text: raw, addSpecialTokens: false).count * 2 + 24)
+        let candidate = generate(prompt: prompt, draft: raw, cache: cleanupCache, maxTokens: maxNew)
+        let snippets = [
+            cursorContext.beforeCursor,
+            cursorContext.afterCursor,
+            cursorContext.screenSnippet,
+            cursorContext.windowTitle ?? "",
+        ].filter { !$0.isEmpty }
+        guard !TextCleaner.hasContextLeak(
+            candidate: candidate,
+            raw: raw,
+            contextSnippets: snippets,
+            allowShrink: SelfCorrectionDetector.hasSelfCorrectionCue(raw)
+        ) else {
+            return nil
+        }
+        return candidate
+    }
+
+    /// Applies a spoken edit instruction to currently selected text.
+    func rewriteSelection(
+        selected: String,
+        instruction: String,
+        cursorContext: DictationContext,
+        vocabulary: [String]
+    ) -> String? {
+        guard let context, let activeModel, !selected.isEmpty, !instruction.isEmpty else { return nil }
+        var lead = ""
+        if let app = cursorContext.appName, !app.isEmpty {
+            lead += "App: \(app)\n"
+        }
+        if !vocabulary.isEmpty {
+            lead += "Vocabulary: \(vocabulary.joined(separator: ", "))\n"
+        }
+        let requestText = lead + "Selected text:\n\(selected)\nInstruction: \(instruction)" + replySuffix(for: activeModel.family)
+        let prompt = context.tokenizer.encode(text: requestText, addSpecialTokens: false)
+        let selectedTokens = context.tokenizer.encode(text: selected, addSpecialTokens: false).count
+        let maxNew = max(64, selectedTokens * 2 + 48)
+        var out = generate(prompt: prompt, draft: selected, cache: rewriteCache, maxTokens: maxNew)
+        if !selected.contains("```"), out.hasPrefix("```"), out.hasSuffix("```") {
+            let lines = out.split(separator: "\n", omittingEmptySubsequences: false)
+            if lines.count >= 3 {
+                out = lines.dropFirst().dropLast().joined(separator: "\n")
+            }
+        }
+        let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private func generate(prompt: [Int], draft: String, cache baseCache: [KVCache], maxTokens: Int) -> String {
+        guard let context else { return "" }
+        let tokenizer = context.tokenizer
         let draftSource = canTrim ? tokenizer.encode(text: draft, addSpecialTokens: false) : []
-        let cache = prefixCache.map { $0.copy() }
+        let cache = baseCache.map { $0.copy() }
 
         var next = greedy(forward(prompt, cache)).last!
         var output: [Int] = []
         var position = 0
-        while !stopTokens.contains(next) && output.count < prompt.count * 2 + 32 {
+        while !stopTokens.contains(next) && output.count < maxTokens {
             output.append(next)
             let draft = lookup(output, in: draftSource, from: &position)
             let predictions = greedy(forward([next] + draft, cache))
@@ -158,6 +273,32 @@ actor Fuser {
         }
         let decoded = tokenizer.decode(tokenIds: output, skipSpecialTokens: true)
         return TextCleaner.stripReasoningArtifacts(decoded)
+    }
+
+    private static func formatContextHeader(
+        _ ctx: DictationContext,
+        vocabulary: [String],
+        maxBefore: Int,
+        maxAfter: Int
+    ) -> String {
+        var lead = ""
+        if !ctx.isSensitiveField {
+            if let app = ctx.appName, !app.isEmpty {
+                lead += "App: \(app)\n"
+            }
+            if !ctx.beforeCursor.isEmpty {
+                let tail = ctx.beforeCursor.suffix(maxBefore).replacingOccurrences(of: "\n", with: " ")
+                lead += "Text before cursor (reference only, never repeat): \"…\(tail)\"\n"
+            }
+            if !ctx.afterCursor.isEmpty {
+                let head = ctx.afterCursor.prefix(maxAfter).replacingOccurrences(of: "\n", with: " ")
+                lead += "Text after cursor (reference only, never repeat): \"\(head)…\"\n"
+            }
+        }
+        if !vocabulary.isEmpty {
+            lead += "Vocabulary: \(vocabulary.joined(separator: ", "))\n"
+        }
+        return lead
     }
 
     /// Whether `next` continues the same sentence as `previous`; nil until the model has loaded.

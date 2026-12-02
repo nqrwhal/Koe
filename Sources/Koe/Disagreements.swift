@@ -65,13 +65,22 @@ struct Disagreements {
         case word(String)
         /// `alternative`: A's words, or the vocabulary term for a near miss. `fallback`: B's words.
         case choice(alternative: String, fallback: String, trailing: String)
+        /// Agreed ordinary English word that phonetically matches a non-English context term ("image" vs "Immich").
+        /// Both recognizers keep `heard`, while Fuser decides semantically whether `candidate` fits better.
+        case homophoneHint(heard: String, candidate: String, trailing: String)
     }
 
     private(set) var choiceCount = 0
     private var pieces: [Piece] = []
 
     /// Standalone hesitation fillers A drops that B sometimes preserves.
-    private static let fillers: Set<String> = ["um", "uh", "uhm", "er", "erm", "hmm", "mm", "mhm"]
+    private static let fillers: Set<String> = ["um", "uh", "uhm", "uhh", "umm", "ah", "eh", "er", "erm", "hmm", "mm", "mhm"]
+
+    /// Words after a lowercase continuation boundary where a mid-clip period is genuinely spurious.
+    private static let midClauseContinuationWords: Set<String> = [
+        "and", "or", "but", "for", "with", "to", "of", "in", "on", "at", "from", "by",
+        "about", "into", "that", "which", "because", "while", "than", "as",
+    ]
 
     /// Function words after which ASR models frequently insert spurious pause commas.
     private static let commaProneFunctionWords: Set<String> = [
@@ -83,7 +92,14 @@ struct Disagreements {
         "would", "should", "may", "might", "must", "like", "very", "really", "just", "quite",
     ]
 
-    init(a: String, b: String, terms: [String], baseHasNativePunctuation: Bool = true) {
+    init(
+        a: String,
+        b: String,
+        terms: [String],
+        contextTerms: [String] = [],
+        baseHasNativePunctuation: Bool = true,
+        qwenHadContext: Bool = false
+    ) {
         let cleanA = TextCleaner.repairMidWordPunctuation(a)
         let cleanB = TextCleaner.repairMidWordPunctuation(b)
         let aWords = cleanA.split(whereSeparator: \.isWhitespace).map(String.init)
@@ -130,16 +146,32 @@ struct Disagreements {
                 pieces += chosen.map(Piece.word)
                 lastEmittedWord = chosen.last
             } else if !gapA.isEmpty || !gapB.isEmpty {
-                addChoice(a: gapA.joined(separator: " "), b: gapB)
-                lastEmittedWord = gapB.last ?? gapA.last
+                if qwenHadContext, !gapA.isEmpty, !gapB.isEmpty,
+                   let canonicalB = Self.canonicalContextMatch(gapB: gapB, gapA: Array(gapA), contextTerms: contextTerms)
+                {
+                    pieces += canonicalB.map(Piece.word)
+                    lastEmittedWord = canonicalB.last
+                } else {
+                    addChoice(a: gapA.joined(separator: " "), b: gapB)
+                    lastEmittedWord = gapB.last ?? gapA.last
+                }
             }
             if mj < bWords.count {
-                let nextIsLowerA = (mi + 1 < aWords.count) && (aWords[mi + 1].first?.isLowercase ?? false)
+                let nextWordA = (mi + 1 < aWords.count) ? aWords[mi + 1] : nil
+                let nextIsLowerA = nextWordA?.first?.isLowercase ?? false
+                let nextStartsUpperA = nextWordA?.first?.isUppercase ?? false
+                let nextWordLowerA = nextWordA?
+                    .trimmingCharacters(in: CharacterSet(charactersIn: ".,?!;:\"'()"))
+                    .lowercased() ?? ""
+                let nextIsDroppedFillerB = (mj + 1 < bWords.count) && Self.fillers.contains(Self.key(bWords[mj + 1]))
                 let word = Self.chooseAgreedWord(
                     a: aWords[mi],
                     b: bWords[mj],
                     prevWord: lastEmittedWord,
                     nextIsLowerA: nextIsLowerA,
+                    nextStartsUpperA: nextStartsUpperA,
+                    nextWordLowerA: nextWordLowerA,
+                    nextIsDroppedFillerB: nextIsDroppedFillerB,
                     isNearEnd: mj >= bWords.count - 2,
                     isMidClip: mj < bWords.count - 1,
                     baseHasNativePunctuation: baseHasNativePunctuation
@@ -150,7 +182,40 @@ struct Disagreements {
             i = mi + 1
             j = mj + 1
         }
-        markNearMisses(terms: terms)
+        markNearMisses(terms: terms, contextTerms: contextTerms, qwenHadContext: qwenHadContext)
+    }
+
+    private static func canonicalContextMatch(gapB: [String], gapA: [String], contextTerms: [String]) -> [String]? {
+        guard !contextTerms.isEmpty else { return nil }
+        let lettersB = Vocabulary.letters(gapB.joined(separator: " "))
+        let lettersA = Vocabulary.letters(gapA.joined(separator: " "))
+        guard !lettersB.isEmpty, !lettersA.isEmpty else { return nil }
+
+        guard let matchedTerm = contextTerms.first(where: { Vocabulary.letters($0) == lettersB }) else {
+            return nil
+        }
+        // If A also matches a context term, let Fuser arbitrate.
+        if contextTerms.contains(where: { Vocabulary.letters($0) == lettersA }) {
+            return nil
+        }
+
+        let phoneticMatch = Vocabulary.phoneticKey(gapA.joined(separator: " ")) == Vocabulary.phoneticKey(matchedTerm)
+        let simClose = Vocabulary.similarity(lettersA, lettersB) >= 0.45
+        let nonDictMishearing = gapA.count == 1 && gapB.count == 1
+            && !Vocabulary.isDictionaryWord(lettersA)
+            && abs(lettersA.count - lettersB.count) <= 3
+        guard phoneticMatch || simClose || nonDictMishearing else { return nil }
+
+        let termWords = matchedTerm.split(whereSeparator: \.isWhitespace).map(String.init)
+        let leading = String(gapB.first!.prefix(while: { !$0.isLetter && !$0.isNumber }))
+        let trailing = trailingPunct(gapB.last!)
+        if termWords.count <= 1 {
+            return [leading + matchedTerm + trailing]
+        }
+        var out = termWords
+        out[0] = leading + out[0]
+        out[out.count - 1] = out[out.count - 1] + trailing
+        return out
     }
 
     /// Reconciles casing and punctuation when both recognizers heard the exact same word.
@@ -159,6 +224,9 @@ struct Disagreements {
         b: String,
         prevWord: String?,
         nextIsLowerA: Bool,
+        nextStartsUpperA: Bool,
+        nextWordLowerA: String,
+        nextIsDroppedFillerB: Bool,
         isNearEnd: Bool,
         isMidClip: Bool,
         baseHasNativePunctuation: Bool
@@ -194,22 +262,26 @@ struct Disagreements {
         let leadB = String(safeB.prefix(while: { !$0.isLetter && !$0.isNumber }))
         let trailA = trailingPunct(safeA)
         var trailB = trailingPunct(safeB)
+        let lowerCore = coreB.lowercased()
 
-        // Mid-clip period truncation guard: if B ended with "." mid-clip while A did not end a sentence
-        // and A continues lowercase (or the word is a dangling function word like "to." / "we."), drop B's period.
+        // Mid-clip period truncation guard: only drop B's period on dangling function words
+        // ("to.", "we.") or tight mid-clause continuations; never downgrade B's clean sentence
+        // break to A's comma splice ("hour or so. Previously" must stay a period).
         if isMidClip && trailB == "." && !".?!".contains(trailA) {
-            let lowerCore = coreB.lowercased()
-            if trailA == "," {
-                trailB = ","
-            } else if baseHasNativePunctuation && (nextIsLowerA || commaProneFunctionWords.contains(lowerCore)) {
+            if commaProneFunctionWords.contains(lowerCore)
+                || (baseHasNativePunctuation && nextIsLowerA && midClauseContinuationWords.contains(nextWordLowerA))
+            {
                 trailB = ""
             }
+        } else if isMidClip && trailA == "." && trailB == "," && nextStartsUpperA && !commaProneFunctionWords.contains(lowerCore) {
+            // Preserve A's clean sentence boundary when B slipped in a comma splice ("adding commas. We should").
+            trailB = "."
         }
 
         // Spurious comma filter: B put "," where A had none.
         if trailB == "," && trailA.isEmpty {
-            let lowerCore = coreB.lowercased()
-            if commaProneFunctionWords.contains(lowerCore) {
+            if commaProneFunctionWords.contains(lowerCore) || nextIsDroppedFillerB {
+                // Avoid orphaned filler commas like "now, um, seeing" -> "now seeing".
                 trailB = ""
             } else if baseHasNativePunctuation && (isNearEnd || prevWord == nil) {
                 // Parakeet Unified rarely misses real pauses near start/end; Qwen often inserts hesitation commas ("on device, dictation").
@@ -270,6 +342,18 @@ struct Disagreements {
                     ? [Slot(text: "", disputed: true, alternative: alternative)]
                     : fallback.split(whereSeparator: \.isWhitespace).map { Slot(text: String($0), disputed: true, alternative: alternative) }
                 disputedText += [alternative, fallback]
+            case .homophoneHint(let heard, let candidate, let trailing):
+                disputed = true
+                let kept = Self.ending(heard, with: trailing)
+                if !kept.isEmpty {
+                    a.append(kept)
+                    b.append(kept)
+                }
+                let alt = Self.ending(candidate, with: trailing)
+                slots += kept.split(whereSeparator: \.isWhitespace).map {
+                    Slot(text: String($0), disputed: true, alternative: alt)
+                }
+                disputedText += [kept, alt]
             }
             if let last = b.last?.last, ".?!".contains(last) { flush() }
         }
@@ -294,19 +378,41 @@ struct Disagreements {
         pieces.append(.choice(alternative: a, fallback: b.joined(separator: " "), trailing: trailing))
     }
 
-    /// Agreed words that nearly spell a vocabulary term ("whisper flow" for "Wispr Flow") become choices too.
-    private mutating func markNearMisses(terms: [String]) {
+    /// Agreed words that nearly spell a vocabulary term ("whisper flow" for "Wispr Flow") or sound
+    /// like a screen/cursor context term ("image" -> "Immich") become choices / semantic hints.
+    private mutating func markNearMisses(terms: [String], contextTerms: [String], qwenHadContext: Bool) {
+        let nonEnglishContextTerms = contextTerms.filter { ContextTermExtractor.isNonEnglishDomainTerm($0) }
         var index = 0
         while index < pieces.count {
             var run: [String] = []
             var end = index
             while end < pieces.count, case .word(let w) = pieces[end] { run.append(w); end += 1 }
-            if let (range, term) = Vocabulary.nearMiss(in: run, terms: terms) {
+            if !run.isEmpty, let (range, term) = Vocabulary.nearMiss(
+                in: run,
+                terms: terms,
+                contextTerms: contextTerms,
+                allowSingleEnglishHomophones: false
+            ) {
                 let span = run[range].joined(separator: " ")
                 let trailing = span.last.map { ".,?!;:".contains($0) ? String($0) : "" } ?? ""
                 choiceCount += 1
                 pieces.replaceSubrange((index + range.lowerBound)..<(index + range.upperBound),
                                        with: [.choice(alternative: term, fallback: span, trailing: trailing)])
+                continue  // rescan this run
+            }
+            if qwenHadContext, !run.isEmpty, !nonEnglishContextTerms.isEmpty,
+               let (range, term) = Vocabulary.nearMiss(
+                   in: run,
+                   terms: [],
+                   contextTerms: nonEnglishContextTerms,
+                   allowSingleEnglishHomophones: true
+               )
+            {
+                let span = run[range].joined(separator: " ")
+                let trailing = span.last.map { ".,?!;:".contains($0) ? String($0) : "" } ?? ""
+                choiceCount += 1
+                pieces.replaceSubrange((index + range.lowerBound)..<(index + range.upperBound),
+                                       with: [.homophoneHint(heard: span, candidate: term, trailing: trailing)])
                 continue  // rescan this run
             }
             index = end + 1

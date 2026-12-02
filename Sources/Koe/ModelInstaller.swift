@@ -18,7 +18,11 @@ enum ModelInstaller {
          hub.appendingPathComponent("mlx-audio/" + repo.replacingOccurrences(of: "/", with: "_"))]
     }
 
-    static func run(fuser: FuserModel = .qwen3_1_7b, includeGPU: Bool = true) async -> Int32 {
+    static func run(
+        fuser: FuserModel = .qwen3_1_7b,
+        qwenASR: QwenASRVariant = .qwen06B4Bit,
+        includeGPU: Bool = true
+    ) async -> Int32 {
         setvbuf(stdout, nil, _IOLBF, 0)
         var models = [
             Model(id: "parakeet", bytes: 610_000_000, name: "Parakeet Unified 0.6B",
@@ -36,10 +40,12 @@ enum ModelInstaller {
         ]
 
         if includeGPU {
+            let qwenBytes = qwenASR == .qwen06B8Bit ? 969_000_000 : 684_000_000
+            let qwenName = qwenASR == .qwen06B8Bit ? "Qwen3-ASR 0.6B (8-bit)" : "Qwen3-ASR speech model"
             models.append(
-                Model(id: "qwen", bytes: 684_000_000, name: "Qwen3-ASR speech model",
-                      folders: huggingFace("mlx-community/Qwen3-ASR-0.6B-4bit")) { ticker in
-                    try await QwenTranscriber.download { ticker.update($0) }
+                Model(id: "qwen", bytes: qwenBytes, name: qwenName,
+                      folders: huggingFace(qwenASR.repoID)) { ticker in
+                    try await QwenTranscriber.download(variant: qwenASR) { ticker.update($0) }
                 }
             )
             models.append(

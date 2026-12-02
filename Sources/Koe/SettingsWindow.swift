@@ -44,6 +44,8 @@ final class SettingsWindowState: ObservableObject {
     @Published var modelErrorText: String?
     @Published var availableMics: [Recorder.AudioInputDevice] = []
     @Published var memorySnapshot = MemoryMonitor.current()
+    @Published var lastContextSummary: String = "No dictation context captured yet"
+    @Published var lastContextTerms: [String] = []
 }
 
 @MainActor
@@ -93,6 +95,11 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         if refreshMemory {
             state.memorySnapshot = MemoryMonitor.current()
         }
+    }
+
+    func updateLastContext(_ ctx: DictationContext) {
+        state.lastContextSummary = ctx.summaryLabel
+        state.lastContextTerms = ctx.isSensitiveField ? [] : ctx.extractedTerms
     }
 
     func open(tab: SettingsTab = .general) {
@@ -226,7 +233,7 @@ private struct SettingsRootView: View {
                 case .models:
                     ModelsSettingsView(state: state, settings: settings, pipeline: pipeline, onApply: onModelReloadRequested)
                 case .tuning:
-                    TuningSettingsView(settings: settings)
+                    TuningSettingsView(state: state, settings: settings)
                 case .vocabulary:
                     VocabularySettingsView(onVocabularyChanged: onVocabularyChanged)
                 case .history:
@@ -621,6 +628,12 @@ private struct ModelsSettingsView: View {
                 if settings.engineMode == .aneSolo {
                     Toggle("Personal Vocabulary CTC Boosting (+106 MB)", isOn: $settings.ctcVocabBoosting)
                 } else {
+                    Picker("Second Recognizer (GPU)", selection: $settings.qwenASRVariant) {
+                        ForEach(QwenASRVariant.allCases) { variant in
+                            Text(variant.displayName).tag(variant)
+                        }
+                    }
+
                     Picker("Fuser LLM (GPU)", selection: $settings.fuserModel) {
                         ForEach(FuserModel.allCases) { model in
                             Text("\(model.displayName) · \(model.sizeSummary)").tag(model)
@@ -671,6 +684,7 @@ private struct MetricBadge: View {
 // MARK: - 3. Tuning & Cleanup Tab
 
 private struct TuningSettingsView: View {
+    @ObservedObject var state: SettingsWindowState
     @ObservedObject var settings: AppSettings
     @State private var sampleInput = "Um, I want to use the the tuning,s for whisper flow. and dot env"
 
@@ -739,8 +753,41 @@ private struct TuningSettingsView: View {
                 }
             }
 
+            Section("Context & Smart Cleanup") {
+                Toggle("Cursor & app context awareness (reads around cursor via Accessibility)", isOn: $settings.contextAwarenessEnabled)
+                if settings.contextAwarenessEnabled {
+                    Toggle("Also read visible window / chat snippet when cursor text is sparse", isOn: $settings.screenContextEnabled)
+                    Toggle("Treat spoken instructions on selected text as targeted rewrites", isOn: $settings.selectionCommandsEnabled)
+                    Picker("STT Context Prompt", selection: $settings.contextPromptMode) {
+                        ForEach(ContextPromptMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                }
+
+                Picker("Post-Processing", selection: $settings.postProcessingMode) {
+                    ForEach(PostProcessingMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                Text(settings.postProcessingMode.description)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                LabeledContent("Last Captured Context") {
+                    Text(state.lastContextSummary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if !state.lastContextTerms.isEmpty {
+                    Text("Extracted terms: \(state.lastContextTerms.prefix(10).joined(separator: ", "))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             Section("Punctuation & Cleanup") {
-                Toggle("Smart punctuation repair (e.g. \"tuning,s\" → \"tunings,\", \". if\" → \". If\")", isOn: $settings.smartPunctuationCleanup)
+                Toggle("Smart punctuation & pause-break repair (e.g. \"tuning,s\" → \"tunings\", \"flow. and\" → \"flow and\")", isOn: $settings.smartPunctuationCleanup)
                 Toggle("Strip hesitation fillers (um, uh, erm, hmm)", isOn: $settings.removeFillers)
                 Toggle("Collapse immediate stutters (\"the the\" → \"the\")", isOn: $settings.collapseStutters)
 
@@ -919,6 +966,7 @@ private struct HistoryInspectorView: View {
     @State private var selectedID: UUID?
     @State private var audioPlayer: AVAudioPlayer?
     @State private var playingID: UUID?
+    @State private var showRaw = false
     @State private var quickTerm = ""
     @State private var quickAddedMessage: String?
 
@@ -987,6 +1035,8 @@ private struct HistoryInspectorView: View {
 
             Group {
                 if let entry = selected {
+                    let hasRaw = !(entry.rawText ?? "").isEmpty
+                    let displayedText = (showRaw && hasRaw) ? (entry.rawText ?? entry.text) : entry.text
                     ScrollView {
                         VStack(alignment: .leading, spacing: 16) {
                             HStack {
@@ -1008,12 +1058,17 @@ private struct HistoryInspectorView: View {
                                         }
                                     }
                                 }
+                                if hasRaw, let rawText = entry.rawText {
+                                    Button("Paste Raw") {
+                                        onPaste(rawText)
+                                    }
+                                }
                                 Button("Copy") {
                                     NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(entry.text, forType: .string)
+                                    NSPasteboard.general.setString(displayedText, forType: .string)
                                 }
                                 Button("Paste") {
-                                    onPaste(entry.text)
+                                    onPaste(displayedText)
                                 }
                                 .buttonStyle(.borderedProminent)
                             }
@@ -1022,6 +1077,11 @@ private struct HistoryInspectorView: View {
                                 RouteBadge(route: entry.route)
                                 Text("Release wait: \(entry.tailMs) ms")
                                     .font(.caption.monospacedDigit())
+                                if let app = entry.appName, !app.isEmpty {
+                                    Text(app)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
                                 if entry.baseMs > 0 {
                                     Text("Base: \(entry.baseMs) ms")
                                         .font(.caption.monospacedDigit())
@@ -1039,16 +1099,46 @@ private struct HistoryInspectorView: View {
                                 }
                             }
 
-                            GroupBox("Final Transcript") {
-                                Text(entry.text)
-                                    .font(.body)
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(4)
+                            if let terms = entry.contextTerms, !terms.isEmpty {
+                                Text("Context terms: \(terms.prefix(10).joined(separator: ", "))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            GroupBox {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    HStack {
+                                        Text(showRaw && hasRaw ? "Raw Transcript (Verbatim)" : "Final Transcript")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.secondary)
+                                        Spacer()
+                                        if hasRaw {
+                                            Picker("", selection: $showRaw) {
+                                                Text("Processed").tag(false)
+                                                Text("Raw (Verbatim)").tag(true)
+                                            }
+                                            .pickerStyle(.segmented)
+                                            .frame(width: 210)
+                                        }
+                                    }
+                                    Text(displayedText)
+                                        .font(.body)
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .padding(4)
                             }
 
                             GroupBox("Pipeline Diff Inspector") {
                                 VStack(alignment: .leading, spacing: 10) {
+                                    if let sel = entry.selectedText, !sel.isEmpty, entry.route == "rewrite" {
+                                        DiffRow(label: "Selected → Rewritten", diff: wordDiff(from: sel, to: entry.text))
+                                        Divider()
+                                    }
+                                    if let rawText = entry.rawText, !rawText.isEmpty, rawText != entry.text {
+                                        DiffRow(label: "Raw → Final", diff: wordDiff(from: rawText, to: entry.text))
+                                        Divider()
+                                    }
                                     DiffRow(label: "Base ANE → Final", diff: wordDiff(from: entry.baseText, to: entry.text))
                                     if let qwenText = entry.qwenText, !qwenText.isEmpty {
                                         Divider()
@@ -1175,6 +1265,7 @@ private struct RouteBadge: View {
         case "ane-solo": return .blue
         case "agree": return .green
         case "fuse": return .orange
+        case "rewrite": return .purple
         default: return .secondary
         }
     }

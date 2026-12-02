@@ -39,6 +39,7 @@ final class LiveTranscription {
     private let pipeline: Pipeline
     private let vad: VadManager?
     private let options: TuningOptions
+    private let dictationContext: DictationContext
     private let nativeStreaming: Bool
     private let onPartial: (@Sendable (String) -> Void)?
 
@@ -68,12 +69,14 @@ final class LiveTranscription {
         pipeline: Pipeline,
         vad: VadManager?,
         options: TuningOptions,
+        dictationContext: DictationContext = .empty,
         nativeStreaming: Bool,
         onPartial: (@Sendable (String) -> Void)? = nil
     ) {
         self.pipeline = pipeline
         self.vad = vad
         self.options = options
+        self.dictationContext = dictationContext
         self.nativeStreaming = nativeStreaming
         self.onPartial = onPartial
 
@@ -114,7 +117,7 @@ final class LiveTranscription {
 
         if nativeStreaming {
             if !streamStarted {
-                let result = try await pipeline.transcribe(recording, options: options)
+                let result = try await pipeline.transcribe(recording, dictationContext: dictationContext, options: options)
                 return Outcome(
                     text: result.text,
                     segments: [result],
@@ -130,7 +133,12 @@ final class LiveTranscription {
             let rawBase = try await pipeline.finishBaseStream()
             streamStarted = false
             let tailMs = Int(Date().timeIntervalSince(released) * 1000)
-            let result = await pipeline.finishNativeStreamResult(rawBase: rawBase, baseMs: tailMs, options: options)
+            let result = await pipeline.finishNativeStreamResult(
+                rawBase: rawBase,
+                baseMs: tailMs,
+                options: options,
+                context: dictationContext
+            )
             return Outcome(
                 text: result.text,
                 segments: [result],
@@ -143,12 +151,23 @@ final class LiveTranscription {
         let tailSlice = probabilities[min(segmentStart / Self.block, probabilities.count)...]
         let tailSpoken = !tail.isEmpty && (vad == nil || Self.hasSpeech(tailSlice) || Self.hasAudibleEnergy(tail))
         if tailSpoken || pieces.isEmpty {
-            pieces.append(try await Self.transcribe(tail.isEmpty ? recording : tail, after: pieces, with: pipeline, options: options))
+            pieces.append(try await Self.transcribe(
+                tail.isEmpty ? recording : tail,
+                after: pieces,
+                with: pipeline,
+                dictationContext: dictationContext,
+                options: options
+            ))
         }
-        let joined = Self.join(pieces)
-        let finalCleaned = pipeline.cleanFinalText(joined, options: options)
+        let finalText: String
+        if pieces.count == 1 {
+            finalText = pieces[0].result.text
+        } else {
+            let joined = Self.join(pieces)
+            finalText = pipeline.cleanFinalText(joined, options: options, context: dictationContext)
+        }
         return Outcome(
-            text: finalCleaned,
+            text: finalText,
             segments: pieces.map(\.result),
             tailMs: Int(Date().timeIntervalSince(released) * 1000)
         )
@@ -251,9 +270,10 @@ final class LiveTranscription {
         let previous = pending
         let pipeline = pipeline
         let opts = options
+        let ctx = dictationContext
         pending = Task {
             let done = try await previous?.value ?? []
-            return done + [try await Self.transcribe(segment, after: done, with: pipeline, options: opts)]
+            return done + [try await Self.transcribe(segment, after: done, with: pipeline, dictationContext: ctx, options: opts)]
         }
     }
 
@@ -261,10 +281,11 @@ final class LiveTranscription {
         _ audio: [Float],
         after done: [Piece],
         with pipeline: Pipeline,
+        dictationContext: DictationContext,
         options: TuningOptions
     ) async throws -> Piece {
         let previous = done.last?.result.text
-        let result = try await pipeline.transcribe(audio, context: previous, options: options)
+        let result = try await pipeline.transcribe(audio, context: previous, dictationContext: dictationContext, options: options)
         var continues = false
         var insertComma = false
         if let previous, previous.hasSuffix("."), !result.text.isEmpty {
