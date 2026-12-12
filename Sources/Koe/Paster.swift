@@ -3,17 +3,24 @@ import ApplicationServices
 
 /// Types text into the focused app by pasting it, then puts the user's clipboard back.
 enum Paster {
-    static func paste(_ text: String, spacing: SpacingMode = .smart, context: DictationContext? = nil) {
+    // A paste can arrive while the next shortcut is already held.
+    static let eventTag: Int64 = 0x4b6f655061737465
+
+    @MainActor private static var pendingRestore: (change: Int, items: [NSPasteboardItem])?
+
+    @MainActor
+    static func paste(_ text: String, spacing: SpacingMode, context: DictationContext) {
         let prepared = prepareText(text, spacing: spacing, context: context)
         guard !prepared.isEmpty else { return }
 
         let pasteboard = NSPasteboard.general
-        let saved = (pasteboard.pasteboardItems ?? []).map { item in
-            let copy = NSPasteboardItem()
-            for type in item.types {
-                if let data = item.data(forType: type) { copy.setData(data, forType: type) }
-            }
-            return copy
+        let saved: [NSPasteboardItem]
+        if let pendingRestore, pendingRestore.change == pasteboard.changeCount {
+            // Another paste is still in flight. Keep the user's original
+            // clipboard, not the short-lived preceding dictation.
+            saved = pendingRestore.items
+        } else {
+            saved = snapshot(pasteboard)
         }
 
         pasteboard.clearContents()
@@ -21,18 +28,32 @@ enum Paster {
         // Tells clipboard managers not to record this temporary entry.
         pasteboard.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
         let ourChange = pasteboard.changeCount
+        pendingRestore = (ourChange, saved)
 
         let source = CGEventSource(stateID: .combinedSessionState)
         for keyDown in [true, false] {
             let event = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: keyDown)  // V
             event?.flags = .maskCommand
+            event?.setIntegerValueField(.eventSourceUserData, value: eventTag)
             event?.post(tap: .cghidEventTap)
         }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            guard pendingRestore?.change == ourChange else { return }
+            pendingRestore = nil
             guard pasteboard.changeCount == ourChange else { return }
             pasteboard.clearContents()
             if !saved.isEmpty { pasteboard.writeObjects(saved) }
+        }
+    }
+
+    private static func snapshot(_ pasteboard: NSPasteboard) -> [NSPasteboardItem] {
+        (pasteboard.pasteboardItems ?? []).map { item in
+            let copy = NSPasteboardItem()
+            for type in item.types {
+                if let data = item.data(forType: type) { copy.setData(data, forType: type) }
+            }
+            return copy
         }
     }
 
@@ -42,30 +63,22 @@ enum Paster {
 
         switch spacing {
         case .none:
-            return trimmed
+            return context?.hasSelection == true ? text : trimmed
         case .trailingSpace:
             return trimmed + " "
         case .smart:
-            let charBefore: Character??
-            let charAfter: Character?
-            if let context, !context.isSensitiveField,
-               (!context.beforeCursor.isEmpty || !context.afterCursor.isEmpty || !context.selectedText.isEmpty)
-            {
-                charBefore = .some(context.beforeCursor.last)
-                charAfter = context.selectedText.isEmpty ? context.afterCursor.first : nil
-            } else {
-                charBefore = characterBeforeCursor()
-                charAfter = nil
-            }
-
-            if let charBefore {
+            if context?.isSensitiveField == true { return trimmed }
+            if let context, context.hasCaret {
+                if context.insideIdentifier { return trimmed }
+                let charBefore = context.beforeCursor.last
+                let charAfter = context.afterCursor.first
                 var result = trimmed
-                if let c = charBefore, !c.isWhitespace, !"([{\"'/`\n\r".contains(c),
+                if let c = charBefore, !c.isWhitespace, !"([{\"'/`“‘\n\r".contains(c),
                    let first = result.first, !".,?!;:)]}".contains(first)
                 {
                     result = " " + result
                 }
-                if let after = charAfter, !after.isWhitespace, !")]}\"'.,?!;:".contains(after),
+                if let after = charAfter, !after.isWhitespace, !")]}\"'”’.,?!;:".contains(after),
                    let last = result.last, !"-/".contains(last)
                 {
                     result += " "
@@ -76,40 +89,5 @@ enum Paster {
             // fall back to trailing space so consecutive dictations don't run together.
             return trimmed + " "
         }
-    }
-
-    /// Returns `Optional<Character?>`: `.none` means AX text inspection is unavailable;
-    /// `.some(nil)` means cursor is at offset 0 (start of field); `.some(char)` is the preceding char.
-    private static func characterBeforeCursor() -> Character?? {
-        let systemWide = AXUIElementCreateSystemWide()
-        var focusedRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
-              let focusedRef
-        else { return nil }
-        let focused = focusedRef as! AXUIElement
-
-        var rangeRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(focused, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
-              let rangeRef
-        else { return nil }
-        let axRangeVal = rangeRef as! AXValue
-        guard AXValueGetType(axRangeVal) == .cfRange else { return nil }
-
-        var range = CFRange(location: 0, length: 0)
-        guard AXValueGetValue(axRangeVal, .cfRange, &range) else { return nil }
-        if range.location <= 0 { return .some(nil) }
-
-        var prevRange = CFRange(location: range.location - 1, length: 1)
-        guard let prevRangeVal = AXValueCreate(.cfRange, &prevRange) else { return nil }
-        var textRef: CFTypeRef?
-        guard AXUIElementCopyParameterizedAttributeValue(
-            focused,
-            kAXStringForRangeParameterizedAttribute as CFString,
-            prevRangeVal,
-            &textRef
-        ) == .success,
-              let str = textRef as? String
-        else { return nil }
-        return .some(str.last)
     }
 }

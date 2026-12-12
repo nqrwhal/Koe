@@ -40,6 +40,10 @@ actor Transcriber {
     var isLoaded: Bool { loadedBackend != nil }
     var hasVocabularyBoosting: Bool { configuredVocabKey != nil }
 
+    static func canBoost(_ term: String) -> Bool {
+        term.count >= 4 && !term.contains("/")
+    }
+
     /// Backwards-compatible default loader (used by iOS target and simple callers).
     func load(progress: @escaping @Sendable (Double) -> Void) async throws {
         #if os(iOS)
@@ -56,7 +60,7 @@ actor Transcriber {
     ) async throws {
         let validCTCTerms = (ctcTerms ?? [])
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { $0.count >= 4 && !$0.contains("/") }
+            .filter(Self.canBoost)
         let usableCTC = (backend == .parakeetUnifiedStreaming || backend == .parakeetUnifiedBatch) && !validCTCTerms.isEmpty
         let needsDetachCTC = !usableCTC && configuredVocabKey != nil
 
@@ -90,19 +94,12 @@ actor Transcriber {
         }
 
         if usableCTC {
-            await configureVocabularyBoosting(terms: ctcTerms ?? [])
+            await configureVocabularyBoosting(terms: validCTCTerms)
         }
     }
 
-    func configureVocabularyBoosting(terms: [String]) async {
-        guard backend == .parakeetUnifiedStreaming || backend == .parakeetUnifiedBatch else { return }
-        let usable = Array(Set(terms.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { $0.count >= 3 && !$0.contains("/") })).sorted()
-        guard !usable.isEmpty else { return }
-
-        let vocabTerms = usable.filter { $0.count >= 4 }.map { CustomVocabularyTerm(text: $0, weight: 8.0) }
-        guard !vocabTerms.isEmpty else { return }
-
+    private func configureVocabularyBoosting(terms: [String]) async {
+        let usable = Set(terms).sorted()
         let key = "\(backend.rawValue)|" + usable.joined(separator: "\u{1F}")
         if key == configuredVocabKey { return }
 
@@ -111,6 +108,7 @@ actor Transcriber {
                 ctcModels = try await CtcModels.downloadAndLoad(variant: .ctc110m)
             }
             guard let ctcModels else { return }
+            let vocabTerms = usable.map { CustomVocabularyTerm(text: $0, weight: 8.0) }
             let context = CustomVocabularyContext(terms: vocabTerms, minSimilarity: 0.68, minTermLength: 4)
             if let streamingUnified {
                 try await streamingUnified.configureVocabularyBoosting(vocabulary: context, ctcModels: ctcModels)
@@ -121,13 +119,11 @@ actor Transcriber {
             configuredVocabKey = key
         } catch {
             log.error("CTC vocabulary boosting setup failed: \(error.localizedDescription, privacy: .public)")
+            // A failed replacement leaves the old vocabulary inside the manager.
+            if configuredVocabKey != nil {
+                try? await load(backend: backend, ctcTerms: nil) { _ in }
+            }
         }
-    }
-
-    func disableVocabularyBoosting() async {
-        configuredVocabKey = nil
-        ctcModels = nil
-        // FluidAudio doesn't expose a clearVocabularyBoosting method, so reload if needed later.
     }
 
     // MARK: - Streaming Session (Parakeet Unified Streaming)
@@ -143,15 +139,16 @@ actor Transcriber {
     }
 
     func appendStreamSamples(_ samples: [Float], sampleRate: Double = 16_000) async throws {
-        guard let streamingUnified, !samples.isEmpty else { return }
+        guard !samples.isEmpty else { return }
+        guard let streamingUnified else { throw ASRError.notInitialized }
         let audio = sampleRate == 16_000 ? samples : try converter.resample(samples, from: sampleRate)
-        guard !audio.isEmpty, let buffer = makeBuffer(audio) else { return }
+        guard !audio.isEmpty, let buffer = makeBuffer(audio) else { throw ASRError.notInitialized }
         try await streamingUnified.appendAudio(buffer)
         streamAppendedSamples += audio.count
     }
 
     func processStream() async throws {
-        guard let streamingUnified else { return }
+        guard let streamingUnified else { throw ASRError.notInitialized }
         try await streamingUnified.processBufferedAudio()
     }
 
@@ -160,7 +157,7 @@ actor Transcriber {
         return await streamingUnified.getPartialTranscript()
     }
 
-    func finishStream() async throws -> String {
+    func finishStream() async throws -> (text: String, words: [WordTiming]) {
         guard let streamingUnified else { throw ASRError.notInitialized }
         if streamAppendedSamples > 0 {
             let padCount = max(Self.trailingSilenceSamples, 16_000 - streamAppendedSamples)
@@ -170,9 +167,10 @@ actor Transcriber {
             }
         }
         let raw = try await streamingUnified.finish()
+        let words = await streamingUnified.consumeWordTimings()
         try await streamingUnified.reset()
         streamAppendedSamples = 0
-        return Self.cleanOutput(raw)
+        return (Self.cleanOutput(raw), words)
     }
 
     func cancelStream() async {

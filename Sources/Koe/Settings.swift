@@ -19,7 +19,7 @@ enum EngineMode: String, Codable, CaseIterable, Identifiable {
     var subtitle: String {
         switch self {
         case .aneSolo: return "Parakeet Unified on Neural Engine + CTC Vocabulary Boosting"
-        case .hybrid: return "Base ANE model + Qwen3-ASR in parallel + LLM fusion on disagreements"
+        case .hybrid: return "Continuous dictation with a second local recognizer and language model"
         }
     }
 }
@@ -50,7 +50,7 @@ enum BaseModel: String, Codable, CaseIterable, Identifiable {
     var detail: String {
         switch self {
         case .parakeetUnifiedStreaming:
-            return "Continuous streaming RNNT on Neural Engine; native punctuation, no pause truncation (~400 MB)"
+            return "Streams continuously on the Neural Engine across pauses."
         case .parakeetUnifiedBatch:
             return "15s overlapping full-attention window on Neural Engine; highest standalone accuracy (~600 MB)"
         case .bark3Clean:
@@ -71,6 +71,7 @@ enum FuserModel: String, Codable, CaseIterable, Identifiable {
     case qwen3_0_6b = "qwen3-0.6b"
     case qwen3_5_0_8b = "qwen3.5-0.8b"
     case qwen3_1_7b = "qwen3-1.7b"
+    case qwen3_4b = "qwen3-4b"
     case gemma4_e2b = "gemma4-e2b"
     case gemma4_e4b = "gemma4-e4b"
 
@@ -84,7 +85,7 @@ enum FuserModel: String, Codable, CaseIterable, Identifiable {
 
     var family: Family {
         switch self {
-        case .qwen3_0_6b, .qwen3_1_7b: return .qwen3
+        case .qwen3_0_6b, .qwen3_1_7b, .qwen3_4b: return .qwen3
         case .qwen3_5_0_8b: return .qwen35
         case .gemma4_e2b, .gemma4_e4b: return .gemma4
         }
@@ -95,6 +96,7 @@ enum FuserModel: String, Codable, CaseIterable, Identifiable {
         case .qwen3_0_6b: return "mlx-community/Qwen3-0.6B-4bit"
         case .qwen3_5_0_8b: return "mlx-community/Qwen3.5-0.8B-4bit"
         case .qwen3_1_7b: return "mlx-community/Qwen3-1.7B-4bit"
+        case .qwen3_4b: return "mlx-community/Qwen3-4B-Instruct-2507-4bit"
         case .gemma4_e2b: return "mlx-community/gemma-4-e2b-it-4bit"
         case .gemma4_e4b: return "mlx-community/gemma-4-e4b-it-4bit"
         }
@@ -105,6 +107,7 @@ enum FuserModel: String, Codable, CaseIterable, Identifiable {
         case .qwen3_0_6b: return "Qwen3 0.6B (4-bit)"
         case .qwen3_5_0_8b: return "Qwen3.5 0.8B (4-bit)"
         case .qwen3_1_7b: return "Qwen3 1.7B (4-bit)"
+        case .qwen3_4b: return "Qwen3 4B Instruct (4-bit)"
         case .gemma4_e2b: return "Gemma 4 E2B (4-bit)"
         case .gemma4_e4b: return "Gemma 4 E4B (4-bit)"
         }
@@ -115,6 +118,7 @@ enum FuserModel: String, Codable, CaseIterable, Identifiable {
         case .qwen3_0_6b: return 351_000_000
         case .qwen3_5_0_8b: return 652_000_000
         case .qwen3_1_7b: return 984_000_000
+        case .qwen3_4b: return 2_260_000_000
         case .gemma4_e2b: return 3_583_000_000
         case .gemma4_e4b: return 5_179_000_000
         }
@@ -125,6 +129,7 @@ enum FuserModel: String, Codable, CaseIterable, Identifiable {
         case .qwen3_0_6b: return "~0.35 GB disk"
         case .qwen3_5_0_8b: return "~0.65 GB disk"
         case .qwen3_1_7b: return "~0.98 GB disk"
+        case .qwen3_4b: return "~2.26 GB disk"
         case .gemma4_e2b: return "~3.58 GB disk"
         case .gemma4_e4b: return "~5.18 GB disk"
         }
@@ -182,8 +187,8 @@ enum PostProcessingMode: String, Codable, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .off: return "Off (Verbatim Raw)"
-        case .auto: return "Auto (Self-Corrections & Context)"
-        case .alwaysLLM: return "Always Polish (LLM)"
+        case .auto: return "Auto (Local Cleanup)"
+        case .alwaysLLM: return "Always Polish (Full Pass)"
         }
     }
 
@@ -192,9 +197,9 @@ enum PostProcessingMode: String, Codable, CaseIterable, Identifiable {
         case .off:
             return "Outputs raw speech recognition text verbatim without filler stripping, self-correction cleanup, or selection rewrites."
         case .auto:
-            return "Applies fast deterministic cleanup + cursor casing everywhere, and runs the LLM pass for self-corrections and ambiguous context terms."
+            return "Cleans up hesitations, corrections and sentence breaks. Hybrid checks punctuation with a local language model, skipping short, finished replies."
         case .alwaysLLM:
-            return "Runs the contextual LLM cleanup pass on every Hybrid dictation to refine punctuation, tone, and self-corrections."
+            return "Hybrid generates a full punctuation proposal for each dictation. Koe checks it against your spoken words. This takes longer than Auto."
         }
     }
 }
@@ -218,19 +223,30 @@ enum ContextPromptMode: String, Codable, CaseIterable, Identifiable {
 enum QwenASRVariant: String, Codable, CaseIterable, Identifiable {
     case qwen06B4Bit = "0.6b-4bit"
     case qwen06B8Bit = "0.6b-8bit"
+    case qwen17B8Bit = "1.7b-8bit"
 
     var id: String { rawValue }
 
     var repoID: String {
         switch self {
         case .qwen06B4Bit: return "mlx-community/Qwen3-ASR-0.6B-4bit"
+        case .qwen17B8Bit: return "mlx-community/Qwen3-ASR-1.7B-8bit"
         case .qwen06B8Bit: return "mlx-community/Qwen3-ASR-0.6B-8bit"
+        }
+    }
+
+    var downloadBytes: Int {
+        switch self {
+        case .qwen06B4Bit: return 684_000_000
+        case .qwen06B8Bit: return 969_000_000
+        case .qwen17B8Bit: return 2_470_000_000
         }
     }
 
     var displayName: String {
         switch self {
         case .qwen06B4Bit: return "Qwen3-ASR 0.6B (4-bit, ~0.7 GB)"
+        case .qwen17B8Bit: return "Qwen3-ASR 1.7B (8-bit, ~2.5 GB)"
         case .qwen06B8Bit: return "Qwen3-ASR 0.6B (8-bit, ~1.0 GB)"
         }
     }
@@ -446,47 +462,63 @@ struct PipelinePreset: Identifiable {
     let engineMode: EngineMode
     let baseModel: BaseModel
     let fuserModel: FuserModel
+    let qwenASRVariant: QwenASRVariant
     let ctcBoosting: Bool
 
     static let presets: [PipelinePreset] = [
         PipelinePreset(
             id: "ane-solo",
-            title: "ANE Solo (Hex-style)",
-            subtitle: "Parakeet Unified streaming + personal CTC boosting. Zero GPU RAM, ~30–150 ms.",
+            title: "ANE Solo",
+            subtitle: "Continuous Parakeet with personal vocabulary. No GPU models.",
             memoryBadge: "~0.1 GB RAM",
             engineMode: .aneSolo,
             baseModel: .parakeetUnifiedStreaming,
             fuserModel: .qwen3_0_6b,
+            qwenASRVariant: .qwen06B4Bit,
             ctcBoosting: true
         ),
         PipelinePreset(
             id: "ultra-light",
             title: "Ultra-Light Hybrid",
-            subtitle: "Parakeet Unified ∥ Qwen3-ASR 0.6B → Qwen3 0.6B fuser (~540 ms median).",
+            subtitle: "Parakeet and Qwen3-ASR 0.6B with the small 0.6B editor.",
             memoryBadge: "~2.2 GB peak",
             engineMode: .hybrid,
             baseModel: .parakeetUnifiedStreaming,
             fuserModel: .qwen3_0_6b,
+            qwenASRVariant: .qwen06B4Bit,
             ctcBoosting: false
         ),
         PipelinePreset(
             id: "balanced",
-            title: "Balanced Hybrid (Recommended)",
-            subtitle: "Parakeet Unified ∥ Qwen3-ASR 0.6B → Qwen3 1.7B fuser (~480 ms median).",
+            title: "Balanced Hybrid",
+            subtitle: "Parakeet and Qwen3-ASR 0.6B with the 1.7B editor.",
             memoryBadge: "~2.4 GB peak",
             engineMode: .hybrid,
             baseModel: .parakeetUnifiedStreaming,
             fuserModel: .qwen3_1_7b,
+            qwenASRVariant: .qwen06B4Bit,
+            ctcBoosting: false
+        ),
+        PipelinePreset(
+            id: "quality",
+            title: "High Accuracy",
+            subtitle: "Parakeet and Qwen3-ASR 1.7B with the 4B editor for punctuation and corrections.",
+            memoryBadge: "~5 GB peak",
+            engineMode: .hybrid,
+            baseModel: .parakeetUnifiedStreaming,
+            fuserModel: .qwen3_4b,
+            qwenASRVariant: .qwen17B8Bit,
             ctcBoosting: false
         ),
         PipelinePreset(
             id: "gemma-e2b",
             title: "Gemma 4 E2B Hybrid",
-            subtitle: "Parakeet Unified ∥ Qwen3-ASR 0.6B → Gemma 4 E2B fuser (~2.5 s median).",
+            subtitle: "Parakeet and Qwen3-ASR 0.6B with Gemma 4 E2B.",
             memoryBadge: "~4.3 GB peak",
             engineMode: .hybrid,
             baseModel: .parakeetUnifiedStreaming,
             fuserModel: .gemma4_e2b,
+            qwenASRVariant: .qwen06B4Bit,
             ctcBoosting: false
         ),
     ]
@@ -671,7 +703,7 @@ final class AppSettings: ObservableObject {
         releaseTailMs = min(500, max(80, storedTailMs))
         adaptiveReleaseTail = defaults.object(forKey: Keys.adaptiveReleaseTail) as? Bool ?? true
 
-        minSegmentSeconds = defaults.object(forKey: Keys.minSegmentSeconds) as? Double ?? 10.0
+        minSegmentSeconds = defaults.object(forKey: Keys.minSegmentSeconds) as? Double ?? 6.0
         pauseThresholdSeconds = defaults.object(forKey: Keys.pauseThresholdSeconds) as? Double ?? 1.5
         wholeDictationOnly = defaults.object(forKey: Keys.wholeDictationOnly) as? Bool ?? false
         removeFillers = defaults.object(forKey: Keys.removeFillers) as? Bool ?? true
@@ -692,7 +724,10 @@ final class AppSettings: ObservableObject {
         loading = true
         engineMode = preset.engineMode
         baseModel = preset.baseModel
-        fuserModel = preset.fuserModel
+        if preset.engineMode == .hybrid {
+            fuserModel = preset.fuserModel
+            qwenASRVariant = preset.qwenASRVariant
+        }
         ctcVocabBoosting = preset.ctcBoosting
         loading = false
         scheduleNotify(\.pendingModelNotify) { $0.onModelConfigChanged }
@@ -756,7 +791,7 @@ struct TuningOptions: Sendable, Equatable {
     var idleUnloadMinutes: Int = 10
     var releaseTailMs: Int = 220
     var adaptiveReleaseTail: Bool = true
-    var minSegmentSeconds: Double = 10.0
+    var minSegmentSeconds: Double = 6.0
     var pauseThresholdSeconds: Double = 1.5
     var wholeDictationOnly: Bool = false
     var removeFillers: Bool = true

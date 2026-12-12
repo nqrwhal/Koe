@@ -4,7 +4,12 @@ import ApplicationServices
 import Foundation
 
 /// Bounded snapshot of text around the cursor, active selection, and window context captured at dictation start.
-struct DictationContext: Sendable, Codable, Equatable, Hashable {
+struct DictationContext: Sendable {
+    // Identity only. The AX handle is never read for content outside capture.
+    struct Focus: @unchecked Sendable, Equatable {
+        let element: AXUIElement
+        static func == (a: Focus, b: Focus) -> Bool { CFEqual(a.element, b.element) }
+    }
     var appName: String?
     var bundleID: String?
     var windowTitle: String?
@@ -17,6 +22,87 @@ struct DictationContext: Sendable, Codable, Equatable, Hashable {
     var isSensitiveField: Bool
     var isCodeEditor: Bool
     var captureMs: Int
+
+    // Only a real insertion range establishes the caret position. Nearby
+    // labels may help spelling but should never change spacing or case.
+    var processID: pid_t?
+    var focus: Focus?
+    var selectionRange: NSRange?
+    var selectionUnavailable = false
+
+    var hasSelection: Bool {
+        selectionUnavailable || !selectedText.isEmpty || (selectionRange?.length ?? 0) > 0
+    }
+
+    var hasCaret: Bool {
+        selectionRange != nil || !beforeCursor.isEmpty || !afterCursor.isEmpty
+    }
+
+    func matchesSelection(in current: Self) -> Bool {
+        guard !isSensitiveField, !current.isSensitiveField, !selectionUnavailable,
+              !current.selectionUnavailable, !selectedText.isEmpty else { return false }
+        return processID == current.processID && bundleID == current.bundleID && focus == current.focus
+            && selectionRange == current.selectionRange && selectedText == current.selectedText
+    }
+
+    /// Only insert over a selection if it's the selection the speaker
+    /// started with. A changed selection or a partial read is recoverable
+    /// from History without overwriting anything in the target.
+    func canInsert(in current: Self, rewriting: Bool) -> Bool {
+        if let processID, processID != current.processID { return false }
+        if let focus, focus != current.focus { return false }
+        if isSensitiveField != current.isSensitiveField { return false }
+        if rewriting || hasSelection || current.hasSelection { return matchesSelection(in: current) }
+        return true
+    }
+
+    /// Strong syntax immediately at the caret matters more than the app.
+    /// A comment or chat pane in a code editor still takes ordinary prose.
+    var insideIdentifier: Bool {
+        guard isCodeEditor, let end = beforeCursor.last, !end.isWhitespace else { return false }
+        let line = beforeCursor.suffix(200).split(whereSeparator: \.isNewline).last ?? ""
+        let left = line.trimmingCharacters(in: .whitespaces)
+        guard !left.hasPrefix("//"), !left.hasPrefix("# "), !left.hasPrefix("* ") else { return false }
+        if left.hasSuffix("::") || left.hasSuffix("->") { return true }
+        guard let previous = left.dropLast().last,
+              previous.isLetter || previous.isNumber || "_)]".contains(previous) else { return false }
+        if end == "." {
+            return !left.contains(where: \.isWhitespace) || left.contains(where: { "=():[]".contains($0) })
+                || left.hasPrefix("return ")
+        }
+        return end == "(" || end == "["
+    }
+
+    func placed(_ text: String, preserving terms: [String]) -> String {
+        guard hasCaret, !isSensitiveField else { return text }
+        let inline = insideIdentifier
+        var result = TextCleaner.adaptToCursorContext(
+            text, beforeCursor: inline ? "(" : beforeCursor, afterCursor: afterCursor, preservedTerms: terms
+        )
+        if inline {
+            if result.hasSuffix(".") && !result.hasSuffix("..") { result.removeLast() }
+            // The speech model often title-cases the first spoken word.
+            if let spelling = terms.first(where: { $0.caseInsensitiveCompare(result) == .orderedSame }) {
+                return spelling
+            }
+        }
+        return result
+    }
+
+    /// Use the continuous recognizer's draft to retrieve likely names.
+    /// Reserve a few slots for unseen terms near the caret, since the
+    /// primary recognizer may still be several words behind the speaker.
+    func recognitionPrompt(mode: ContextPromptMode, draft: String) -> String {
+        guard mode != .off, !isSensitiveField else { return "" }
+        var context = self
+        let matches = Vocabulary.relevant(to: [draft], personal: [], context: extractedTerms,
+                                          builtIn: [], limit: 6, minimumSimilarity: 0.66)
+        let distinctive = extractedTerms.filter {
+            ContextTermExtractor.isNonEnglishDomainTerm($0) || $0.dropFirst().contains(where: \.isUppercase)
+        }
+        context.extractedTerms = matches + distinctive.prefix(isCodeEditor ? 5 : 3)
+        return context.qwenContextPrompt(mode: mode, maxLength: mode == .termsOnly ? 150 : 300)
+    }
 
     static let empty = DictationContext(
         appName: nil,
@@ -86,9 +172,6 @@ struct DictationContext: Sendable, Codable, Equatable, Hashable {
                 if !beforeCursor.isEmpty {
                     return String(beforeCursor.suffix(160))
                 }
-                if !screenSnippet.isEmpty {
-                    return String(screenSnippet.prefix(160))
-                }
                 return ""
             }()
             let prose = rawProse
@@ -129,7 +212,9 @@ struct DictationContext: Sendable, Codable, Equatable, Hashable {
         }
         var parts: [String] = []
         if let appName, !appName.isEmpty { parts.append(appName) }
-        if !selectedText.isEmpty { parts.append("\(selectedText.count) sel chars") }
+        if selectionUnavailable { parts.append("Selection unavailable") }
+        else if !selectedText.isEmpty { parts.append("\(selectedText.count) selected characters") }
+        else if !hasCaret { parts.append("No caret position") }
         parts.append("\(extractedTerms.count) term\(extractedTerms.count == 1 ? "" : "s")")
         if captureMs > 0 { parts.append("\(captureMs) ms") }
         return parts.joined(separator: " · ")
@@ -167,6 +252,8 @@ enum ContextCapture {
 
     private static let chromiumOrElectronBundleHints: [String] = [
         "com.google.antigravity",
+        "com.openai.codex",
+        "com.openai.chat",
         "com.microsoft.VSCode",
         "com.todesktop.",
         "com.exafunction.windsurf",
@@ -204,7 +291,8 @@ enum ContextCapture {
         guard let lower = bundleID?.lowercased(), !lower.isEmpty else { return false }
         return sensitiveBundlePrefixes.contains { prefix in
             let p = prefix.lowercased()
-            return p.hasSuffix(".") ? lower.hasPrefix(p) : lower == p || lower.hasPrefix(p + ".")
+            let exact = p.hasSuffix(".") ? String(p.dropLast()) : p
+            return lower == exact || lower.hasPrefix(exact + ".")
         }
     }
 
@@ -234,149 +322,147 @@ enum ContextCapture {
             }
         }
         if let title = windowTitle?.lowercased() {
-            let exts = [".swift", ".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".c", ".cpp", ".h", ".yaml", ".yml", ".json", ".toml", ".sql"]
-            if exts.contains(where: { title.contains($0) }) { return true }
+            if title.range(of: #"\.(swift|py|tsx?|jsx?|rs|go|c|cpp|h|ya?ml|json|toml|sql)(?=$|[\s:)\]·—–])"#,
+                           options: .regularExpression) != nil { return true }
         }
         let sample = beforeCursor + "\n" + selectedText
         return sample.contains("func ") || sample.contains("def ") || sample.contains("const ")
             || sample.contains("import ") || (sample.contains("{") && sample.contains("}"))
     }
 
-    /// Captures cursor/selection/window context safely off the main thread. Fail-open on any AX error.
+    /// Read the focused field first. Surrounding material is optional and
+    /// never used for placement. Keep a cheap path for checking focus again.
     static func capture(
         recentDictations: [String] = [],
-        includeScreenContext: Bool = true
+        includeScreenContext: Bool = true,
+        placementOnly: Bool = false,
+        expectedPID: pid_t? = nil,
+        metadataOnly: Bool = false,
+        onFocused: (@Sendable (DictationContext) -> Void)? = nil
     ) -> DictationContext {
         let start = Date()
         func elapsedMs() -> Int { max(0, Int(Date().timeIntervalSince(start) * 1000)) }
-
-        guard AXIsProcessTrusted() else {
-            let cleanRecent = recentDictations.prefix(3).map { String($0.prefix(300)) }
-            let terms = ContextTermExtractor.extract(
-                beforeCursor: "",
-                afterCursor: "",
-                selectedText: "",
-                windowTitle: nil,
-                screenSnippet: "",
-                recentDictations: Array(cleanRecent)
-            )
-            return DictationContext(
-                appName: nil,
-                bundleID: nil,
-                windowTitle: nil,
-                beforeCursor: "",
-                afterCursor: "",
-                selectedText: "",
-                screenSnippet: "",
-                recentDictations: Array(cleanRecent),
-                extractedTerms: terms,
-                isSensitiveField: false,
-                isCodeEditor: false,
-                captureMs: elapsedMs()
-            )
+        let front = NSWorkspace.shared.frontmostApplication
+        let appName = front?.localizedName
+        let bundleID = front?.bundleIdentifier
+        guard let pid = front?.processIdentifier, pid > 0, expectedPID == nil || pid == expectedPID else {
+            return .empty
         }
-
-        let frontApp = NSWorkspace.shared.frontmostApplication
-        let appName = frontApp?.localizedName
-        let bundleID = frontApp?.bundleIdentifier
-        let pid = frontApp?.processIdentifier ?? 0
-
-        if isSensitiveBundleID(bundleID) {
-            return .sensitive(appName: appName, bundleID: bundleID, captureMs: elapsedMs())
+        var snapshot = DictationContext.empty
+        snapshot.appName = appName
+        snapshot.bundleID = bundleID
+        snapshot.processID = pid
+        func sensitive() -> DictationContext {
+            var result = DictationContext.sensitive(appName: appName, bundleID: bundleID, captureMs: elapsedMs())
+            result.processID = pid
+            result.focus = snapshot.focus
+            return result
         }
-
-        let appElement: AXUIElement? = pid > 0 ? AXUIElementCreateApplication(pid) : nil
-        if let appElement {
-            AXUIElementSetMessagingTimeout(appElement, axTimeoutSeconds)
+        if isSensitiveBundleID(bundleID) { return sensitive() }
+        guard AXIsProcessTrusted() else { return snapshot }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, axTimeoutSeconds)
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, axTimeoutSeconds)
+        var target = copyElementAttribute(app, attribute: kAXFocusedUIElementAttribute as String)
+            ?? copyElementAttribute(system, attribute: kAXFocusedUIElementAttribute as String)
+        if let target { AXUIElementSetMessagingTimeout(target, axTimeoutSeconds) }
+        if !placementOnly, !metadataOnly, let bundleID, shouldEnableManualAX(bundleID: bundleID, pid: pid, focused: target) {
+            AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+            AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+            target = copyElementAttribute(app, attribute: kAXFocusedUIElementAttribute as String) ?? target
         }
-        let systemWide = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(systemWide, axTimeoutSeconds)
-
-        var focused = copyElementAttribute(appElement ?? systemWide, attribute: kAXFocusedUIElementAttribute as String)
-            ?? copyElementAttribute(systemWide, attribute: kAXFocusedUIElementAttribute as String)
-
-        if let el = focused {
-            AXUIElementSetMessagingTimeout(el, axTimeoutSeconds)
+        var actualPID: pid_t = 0
+        guard let focused = target, AXUIElementGetPid(focused, &actualPID) == .success, actualPID == pid else {
+            return snapshot
         }
-
-        // Enable Chromium/Electron manual & enhanced accessibility lazily only when text attributes are missing.
-        if let appElement, let bundleID, shouldEnableManualAX(bundleID: bundleID, pid: pid, focused: focused) {
-            AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-            AXUIElementSetAttributeValue(appElement, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
-            Thread.sleep(forTimeInterval: 0.025)
-            focused = copyElementAttribute(appElement, attribute: kAXFocusedUIElementAttribute as String) ?? focused
-            if let el = focused {
-                AXUIElementSetMessagingTimeout(el, axTimeoutSeconds)
+        AXUIElementSetMessagingTimeout(focused, axTimeoutSeconds)
+        snapshot.focus = DictationContext.Focus(element: focused)
+        guard let metadata = fieldMetadata(focused) else { return snapshot }
+        if metadata.sensitive { return sensitive() }
+        // With context disabled, identify the target and secure fields only.
+        guard !metadataOnly else { return snapshot }
+        let range = copyRangeAttribute(focused, attribute: kAXSelectedTextRangeAttribute as String)
+        if let range {
+            snapshot.selectionRange = NSRange(location: range.location, length: range.length)
+        }
+        if range?.length != 0 {
+            if let range, range.length > maxSelectedChars {
+                snapshot.selectionUnavailable = true
+            } else {
+                let selection = copyStringAttribute(focused, attribute: kAXSelectedTextAttribute as String)
+                    ?? range.flatMap { copyStringForRange(focused, location: $0.location, length: $0.length) } ?? ""
+                if ContextTermExtractor.looksLikeSecret(selection) { return sensitive() }
+                if selection.utf16.count <= maxSelectedChars,
+                   range == nil || selection.utf16.count == range?.length {
+                    snapshot.selectedText = selection
+                } else {
+                    snapshot.selectionUnavailable = true
+                }
             }
         }
-
-        if let focused {
-            let role = copyStringAttribute(focused, attribute: kAXRoleAttribute as String)
-            let subrole = copyStringAttribute(focused, attribute: kAXSubroleAttribute as String)
-            let metaParts = [
-                copyStringAttribute(focused, attribute: kAXTitleAttribute as String),
-                copyStringAttribute(focused, attribute: kAXDescriptionAttribute as String),
-                copyStringAttribute(focused, attribute: kAXPlaceholderValueAttribute as String),
-                copyStringAttribute(focused, attribute: kAXIdentifierAttribute as String),
-            ].compactMap { $0 }.joined(separator: " ")
-
-            if isSensitiveFieldMetadata(role: role, subrole: subrole, label: metaParts) {
-                return .sensitive(appName: appName, bundleID: bundleID, captureMs: elapsedMs())
+        // Read the target and selection before making optional range and
+        // window queries. They may stall in a browser or a large document.
+        if let range {
+            onFocused?(snapshot)
+            let (before, after) = readCursorWindow(focused, range: range)
+            snapshot.beforeCursor = before
+            snapshot.afterCursor = after
+        }
+        if !placementOnly {
+            snapshot.isCodeEditor = isCodeEditorApp(
+                bundleID: bundleID, beforeCursor: snapshot.beforeCursor, selectedText: snapshot.selectedText,
+                windowTitle: nil
+            )
+            onFocused?(snapshot)
+            let window = copyElementAttribute(app, attribute: kAXFocusedWindowAttribute as String)
+                ?? copyElementAttribute(focused, attribute: kAXWindowAttribute as String)
+            if let window {
+                AXUIElementSetMessagingTimeout(window, axTimeoutSeconds)
+                if let title = copyStringAttribute(window, attribute: kAXTitleAttribute as String),
+                   !ContextTermExtractor.looksLikeSecret(title) {
+                    snapshot.windowTitle = String(title.prefix(200))
+                }
             }
+            if includeScreenContext && snapshot.beforeCursor.count + snapshot.afterCursor.count < 200 {
+                let deadline = min(start.addingTimeInterval(0.045),
+                                   Date().addingTimeInterval(Double(screenDeadlineMs) / 1000.0))
+                if Date() < deadline {
+                    snapshot.screenSnippet = collectNearbyContext(focused: focused, window: window, deadline: deadline)
+                }
+            }
+            snapshot.recentDictations = recentDictations.prefix(3).compactMap {
+                ContextTermExtractor.looksLikeSecret($0) ? nil : String($0.suffix(300))
+            }
+            snapshot.extractedTerms = ContextTermExtractor.extract(
+                beforeCursor: snapshot.beforeCursor, afterCursor: snapshot.afterCursor,
+                selectedText: snapshot.selectedText, windowTitle: snapshot.windowTitle,
+                screenSnippet: snapshot.screenSnippet, recentDictations: snapshot.recentDictations
+            )
         }
-
-        let windowEl = (appElement.flatMap { copyElementAttribute($0, attribute: kAXFocusedWindowAttribute as String) })
-            ?? (focused.flatMap { copyElementAttribute($0, attribute: kAXWindowAttribute as String) })
-        if let windowEl {
-            AXUIElementSetMessagingTimeout(windowEl, axTimeoutSeconds)
-        }
-        let windowTitle = windowEl.flatMap { copyStringAttribute($0, attribute: kAXTitleAttribute as String) }
-
-        var selectedText = focused.flatMap { copyStringAttribute($0, attribute: kAXSelectedTextAttribute as String) } ?? ""
-        if selectedText.count > maxSelectedChars {
-            selectedText = String(selectedText.prefix(maxSelectedChars))
-        }
-
-        let (beforeCursor, afterCursor) = focused.map(readCursorWindow) ?? ("", "")
-
-        var screenSnippet = ""
-        if includeScreenContext,
-           beforeCursor.count + afterCursor.count < 200
-        {
-            let deadline = Date().addingTimeInterval(Double(screenDeadlineMs) / 1000.0)
-            screenSnippet = collectNearbyContext(focused: focused, window: windowEl, deadline: deadline)
-        }
-
-        let cleanRecent = recentDictations.prefix(3).map { String($0.prefix(300)) }
-        let terms = ContextTermExtractor.extract(
-            beforeCursor: beforeCursor,
-            afterCursor: afterCursor,
-            selectedText: selectedText,
-            windowTitle: windowTitle,
-            screenSnippet: screenSnippet,
-            recentDictations: Array(cleanRecent)
+        snapshot.isCodeEditor = isCodeEditorApp(
+            bundleID: bundleID, beforeCursor: snapshot.beforeCursor, selectedText: snapshot.selectedText,
+            windowTitle: snapshot.windowTitle
         )
-        let isCode = isCodeEditorApp(
-            bundleID: bundleID,
-            beforeCursor: beforeCursor,
-            selectedText: selectedText,
-            windowTitle: windowTitle
-        )
+        snapshot.captureMs = elapsedMs()
+        return snapshot
+    }
 
-        return DictationContext(
-            appName: appName,
-            bundleID: bundleID,
-            windowTitle: windowTitle,
-            beforeCursor: beforeCursor,
-            afterCursor: afterCursor,
-            selectedText: selectedText,
-            screenSnippet: screenSnippet,
-            recentDictations: Array(cleanRecent),
-            extractedTerms: terms,
-            isSensitiveField: false,
-            isCodeEditor: isCode,
-            captureMs: elapsedMs()
-        )
+    /// Get metadata in a single IPC call before requesting any content.
+    private static func fieldMetadata(_ element: AXUIElement) -> (role: String, sensitive: Bool)? {
+        let attributes = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute,
+                          kAXDescriptionAttribute, kAXPlaceholderValueAttribute, kAXIdentifierAttribute]
+        var values: CFArray?
+        if AXUIElementCopyMultipleAttributeValues(element, attributes as CFArray, [], &values) == .success,
+           let fields = values as? [Any], fields.count == 6, let role = fields.first as? String {
+            let label = fields.dropFirst(2).compactMap { $0 as? String }.joined(separator: " ")
+            return (role, isSensitiveFieldMetadata(role: role, subrole: fields[1] as? String, label: label))
+        }
+        guard let role = copyStringAttribute(element, attribute: kAXRoleAttribute as String) else { return nil }
+        let subrole = copyStringAttribute(element, attribute: kAXSubroleAttribute as String)
+        let label = attributes.dropFirst(2).compactMap { copyStringAttribute(element, attribute: $0 as String) }
+            .joined(separator: " ")
+        return (role, isSensitiveFieldMetadata(role: role, subrole: subrole, label: label))
     }
 
     private static func shouldEnableManualAX(bundleID: String, pid: pid_t, focused: AXUIElement?) -> Bool {
@@ -394,82 +480,27 @@ enum ContextCapture {
         }
     }
 
-    private static func readCursorWindow(_ focused: AXUIElement) -> (before: String, after: String) {
-        guard let range = copyRangeAttribute(focused, attribute: kAXSelectedTextRangeAttribute as String) else {
-            if let value = copyStringAttribute(focused, attribute: kAXValueAttribute as String),
-               !value.isEmpty,
-               value.utf16.count <= 2_000,
-               !ContextTermExtractor.looksLikeSecret(value)
-            {
-                return (String(value.suffix(maxBeforeChars)), "")
-            }
-            // Fallback for contenteditable/rich web containers where text lives in direct static-text children.
-            let childText = directChildText(from: focused, limit: 8)
-            if !childText.isEmpty && !ContextTermExtractor.looksLikeSecret(childText) {
-                return (String(childText.suffix(maxBeforeChars)), "")
-            }
-            return ("", "")
+    private static func readCursorWindow(_ focused: AXUIElement, range: CFRange) -> (String, String) {
+        let start = max(0, range.location - maxBeforeChars)
+        let afterStart = range.location + range.length
+        let total = copyIntAttribute(focused, attribute: kAXNumberOfCharactersAttribute as String)
+        if let total, afterStart > total { return ("", "") }
+        let afterLength = total.map { min(maxAfterChars, $0 - afterStart) } ?? maxAfterChars
+        var before = range.location == 0 ? "" : copyStringForRange(focused, location: start, length: range.location - start)
+        var after = afterLength == 0 ? "" : copyStringForRange(focused, location: afterStart, length: afterLength)
+        // Read AXValue only if the field size is bounded and the caret is known.
+        if before == nil || after == nil, let total, total <= 20_000,
+           let full = copyStringAttribute(focused, attribute: kAXValueAttribute as String),
+           full.utf16.count == total {
+            let ns = full as NSString
+            before = before ?? ns.substring(with: NSRange(location: start, length: range.location - start))
+            after = after ?? ns.substring(with: NSRange(location: afterStart, length: afterLength))
         }
-
-        let beforeStart = max(0, range.location - maxBeforeChars)
-        let beforeLen = max(0, range.location - beforeStart)
-        var before = beforeLen > 0 ? (copyStringForRange(focused, location: beforeStart, length: beforeLen) ?? "") : ""
-
-        let afterStart = max(0, range.location + range.length)
-        var after = copyStringForRange(focused, location: afterStart, length: maxAfterChars) ?? ""
-        if after.isEmpty, let charCount = copyIntAttribute(focused, attribute: kAXNumberOfCharactersAttribute as String), charCount > afterStart {
-            let clampedLen = min(maxAfterChars, charCount - afterStart)
-            if clampedLen > 0 {
-                after = copyStringForRange(focused, location: afterStart, length: clampedLen) ?? ""
-            }
+        func safe(_ text: String?) -> String {
+            guard let text, !ContextTermExtractor.looksLikeSecret(text) else { return "" }
+            return text
         }
-
-        // Parameterized AXStringForRange can fail in some AppKit/Electron controls; bounded AXValue fallback.
-        if (before.isEmpty && range.location > 0) || after.isEmpty {
-            if let full = copyStringAttribute(focused, attribute: kAXValueAttribute as String) {
-                let ns = full as NSString
-                if ns.length <= 20_000 {
-                    if before.isEmpty && range.location > 0 && range.location <= ns.length {
-                        let start = max(0, range.location - maxBeforeChars)
-                        before = ns.substring(with: NSRange(location: start, length: range.location - start))
-                    }
-                    if after.isEmpty && afterStart < ns.length {
-                        let len = min(maxAfterChars, ns.length - afterStart)
-                        after = ns.substring(with: NSRange(location: afterStart, length: len))
-                    }
-                }
-            }
-        }
-
-        if ContextTermExtractor.looksLikeSecret(before) { before = "" }
-        if ContextTermExtractor.looksLikeSecret(after) { after = "" }
-        if before.isEmpty && after.isEmpty {
-            let childText = directChildText(from: focused, limit: 8)
-            if !childText.isEmpty && !ContextTermExtractor.looksLikeSecret(childText) {
-                before = String(childText.suffix(maxBeforeChars))
-            }
-        }
-        return (String(before.suffix(maxBeforeChars)), String(after.prefix(maxAfterChars)))
-    }
-
-    private static func directChildText(from element: AXUIElement, limit: Int) -> String {
-        var childrenRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
-              let children = childrenRef as? [AXUIElement]
-        else { return "" }
-        var pieces: [String] = []
-        for child in children.prefix(limit) {
-            let role = copyStringAttribute(child, attribute: kAXRoleAttribute as String) ?? ""
-            if role == (kAXStaticTextRole as String) || role == (kAXTextAreaRole as String) || role == (kAXTextFieldRole as String) {
-                if let val = copyStringAttribute(child, attribute: kAXValueAttribute as String)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines),
-                   !val.isEmpty
-                {
-                    pieces.append(val)
-                }
-            }
-        }
-        return pieces.joined(separator: "\n")
+        return (String(safe(before).suffix(maxBeforeChars)), String(safe(after).prefix(maxAfterChars)))
     }
 
     /// Walks up 1–4 ancestor levels from `focused` so we inspect nearby editor/chat/web nodes instead
@@ -482,7 +513,7 @@ enum ContextCapture {
         if let focused {
             var anchor = focused
             for _ in 0..<4 {
-                guard let parent = copyElementAttribute(anchor, attribute: kAXParentAttribute as String) else { break }
+                guard Date() < deadline, let parent = copyElementAttribute(anchor, attribute: kAXParentAttribute as String) else { break }
                 AXUIElementSetMessagingTimeout(parent, 0.015)
                 let pRole = copyStringAttribute(parent, attribute: kAXRoleAttribute as String) ?? ""
                 anchor = parent
@@ -514,19 +545,12 @@ enum ContextCapture {
             visited += 1
             AXUIElementSetMessagingTimeout(node, 0.015)
 
-            let role = copyStringAttribute(node, attribute: kAXRoleAttribute as String) ?? ""
-            let subrole = copyStringAttribute(node, attribute: kAXSubroleAttribute as String)
-            let label = copyStringAttribute(node, attribute: kAXDescriptionAttribute as String)
-                ?? copyStringAttribute(node, attribute: kAXTitleAttribute as String)
-            if isSensitiveFieldMetadata(role: role, subrole: subrole, label: label) {
-                continue
-            }
-
-            if role == (kAXStaticTextRole as String)
-                || role == (kAXTextAreaRole as String)
-                || role == "AXHeading"
-                || role == (kAXTextFieldRole as String)
-            {
+            guard let metadata = fieldMetadata(node), !metadata.sensitive else { continue }
+            let role = metadata.role
+            // The focused field was already read by range. Don't use other
+            // editable fields as a source of nearby spelling suggestions.
+            if role == kAXTextFieldRole as String || role == kAXTextAreaRole as String || role == "AXComboBox" { continue }
+            if role == kAXStaticTextRole as String || role == "AXHeading" {
                 let text = (copyStringAttribute(node, attribute: kAXValueAttribute as String)
                     ?? copyStringAttribute(node, attribute: kAXTitleAttribute as String)
                     ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -554,6 +578,7 @@ enum ContextCapture {
     private static func copyElementAttribute(_ element: AXUIElement, attribute: String) -> AXUIElement? {
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &ref) == .success, let ref else { return nil }
+        guard CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
         return (ref as! AXUIElement)
     }
 
@@ -572,10 +597,14 @@ enum ContextCapture {
     private static func copyRangeAttribute(_ element: AXUIElement, attribute: String) -> CFRange? {
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &ref) == .success, let ref else { return nil }
+        guard CFGetTypeID(ref) == AXValueGetTypeID() else { return nil }
         let axVal = ref as! AXValue
         guard AXValueGetType(axVal) == .cfRange else { return nil }
         var range = CFRange(location: 0, length: 0)
-        return AXValueGetValue(axVal, .cfRange, &range) ? range : nil
+        guard AXValueGetValue(axVal, .cfRange, &range), range.location >= 0,
+              range.length >= 0, range.length <= Int.max - maxAfterChars,
+              range.location <= Int.max - range.length - maxAfterChars else { return nil }
+        return range
     }
 
     private static func copyStringForRange(_ element: AXUIElement, location: Int, length: Int) -> String? {
@@ -611,11 +640,18 @@ enum ContextTermExtractor {
         "notes", "note", "message", "messages", "chat", "terminal", "browser",
     ]
 
+    private static let secretAssignment = try! NSRegularExpression(pattern: #"(?i)\b(?:password|passcode|api[_ -]?key|access[_ -]?token|authorization|secret)\s*[:=]\s*\S+|\bbearer\s+\S{8,}"#)
+
+    private static func containsSecretAssignment(_ text: String) -> Bool {
+        secretAssignment.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
+    }
+
     static func looksLikeSecret(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
 
         let secretPrefixes = ["sk-", "pk_live_", "sk_live_", "ghp_", "gho_", "ghs_", "github_pat_", "akia", "xoxb-", "xoxp-", "eyj"]
+        if containsSecretAssignment(trimmed) { return true }
         for tok in trimmed.split(whereSeparator: \.isWhitespace) {
             let token = String(tok).trimmingCharacters(in: CharacterSet(charactersIn: "\"'(),;"))
             let lower = token.lowercased()
@@ -626,7 +662,7 @@ enum ContextTermExtractor {
                 let hasDigit = token.contains(where: \.isNumber)
                 let hasUpper = token.contains(where: \.isUppercase)
                 let hasLower = token.contains(where: \.isLowercase)
-                let isHex = token.allSatisfy { $0.isNumber || ("a"..."f").contains(Character($0.lowercased())) }
+                let isHex = token.allSatisfy(\.isHexDigit)
                 if isHex || (hasDigit && (hasUpper || hasLower)) {
                     return true
                 }
@@ -701,6 +737,7 @@ enum ContextTermExtractor {
 
         let delimiterChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "()[]{}<>,;:"))
         for (text, weight) in sources where !text.isEmpty {
+            if containsSecretAssignment(text) { continue }
             let tokens = text.components(separatedBy: delimiterChars).filter { !$0.isEmpty }
             var prevEndedSentence = true
             for i in tokens.indices {

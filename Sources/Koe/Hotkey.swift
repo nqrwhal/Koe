@@ -9,6 +9,7 @@ final class Hotkey {
     var onRelease: () -> Void = {}
     var onLock: () -> Void = {}
     var onCancel: () -> Void = {}
+    var onShortTap: () -> Void = {}
     var onPasteLast: () -> Void = {}
 
     var binding: KeyBinding = .defaultDictation {
@@ -68,7 +69,7 @@ final class Hotkey {
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return
         }
-        guard !isSuspended else { return }
+        guard !isSuspended, event.getIntegerValueField(.eventSourceUserData) != Paster.eventTag else { return }
 
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
         let flags = event.flags.rawValue
@@ -207,7 +208,7 @@ final class Hotkey {
         state = .idle
         if held < Self.shortTapThreshold {
             lastShortTapRelease = doubleTapLock ? Date() : nil
-            onCancel()
+            onShortTap()
         } else {
             lastShortTapRelease = nil
             onRelease()

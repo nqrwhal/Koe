@@ -14,10 +14,23 @@ struct Disagreements {
         /// Both readings of every disputed span, for picking relevant vocabulary.
         let disputedText: String
         fileprivate let slots: [Slot]
+
+        /// Coalesce runs with the same alternatives. An editor can choose
+        /// a complete reading without generating the surrounding sentence.
+        var readings: [(heard: String, alternative: String)] {
+            var runs: [(String, String)] = []
+            for slot in slots {
+                if runs.last?.1 == slot.alternative {
+                    runs[runs.count - 1].0 += " " + slot.text
+                } else {
+                    runs.append((slot.text, slot.alternative))
+                }
+            }
+            return runs
+        }
     }
 
-    /// One of the aligned words, marked by whether the recognizers disagreed there. A disputed slot
-    /// with no text marks a place where only A heard something.
+    /// One of the aligned words, marked by whether the recognizers disagreed there.
     fileprivate struct Slot {
         let text: String
         let disputed: Bool
@@ -26,7 +39,7 @@ struct Disagreements {
 
     /// Keeps Fuser's answer only where the recognizers disagreed. Words both of them heard come
     /// back as aligned, and nothing is added between them or dropped.
-    static func merge(_ fused: String, into group: some Sequence<Sentence>) -> String {
+    static func merge(_ fused: String, into group: some Sequence<Sentence>, vocabulary: [String] = []) -> String {
         let cleanedFused = TextCleaner.repairMidWordPunctuation(TextCleaner.stripReasoningArtifacts(fused))
         let slots = group.flatMap(\.slots)
         let words = cleanedFused.split(whereSeparator: \.isWhitespace).map(String.init)
@@ -40,25 +53,45 @@ struct Disagreements {
             let qwen = gap.filter(\.disputed).map(\.text).filter { !$0.isEmpty }
             var altSpans: [String] = []
             for slot in gap where slot.disputed && altSpans.last != slot.alternative { altSpans.append(slot.alternative) }
-            let alt = altSpans.joined(separator: " ").split(whereSeparator: \.isWhitespace)
-            // An answer much longer than both readings is hallucinated/looping: fall back to B.
-            let plausible = answer.count <= max(qwen.count, alt.count) + 2
-            var answered = false
-            for slot in gap {
-                if !slot.disputed {
-                    out.append(slot.text)
-                } else if !answered {
-                    out += plausible ? answer : qwen
-                    answered = true
+            let alt = altSpans.joined(separator: " ").split(whereSeparator: \.isWhitespace).map(String.init)
+            // A short answer can be a truncated generation. Never let a
+            // replacement swallow an agreed anchor or invent extra words.
+            let supported = Set((qwen + alt).map(key))
+            let respelled = sameJoinedLetters(answer, qwen) || sameJoinedLetters(answer, alt)
+            let spelling = key(answer.joined())
+            let vocabMatch = !spelling.isEmpty && vocabulary.contains { key($0) == spelling }
+                && [qwen, alt].contains { reading in
+                    let heard = key(reading.joined())
+                    return !heard.isEmpty && (Vocabulary.similarity(heard, spelling) >= 0.66
+                        || Vocabulary.phoneticKey(heard) == Vocabulary.phoneticKey(spelling))
                 }
+            let supportedWords = answer.count >= min(qwen.count, alt.count)
+                && answer.count <= max(qwen.count, alt.count)
+                && answer.allSatisfy { supported.contains(key($0)) }
+            if !answer.isEmpty, !gap.isEmpty, gap.allSatisfy(\.disputed),
+               respelled || vocabMatch || supportedWords, !clipsEnding(qwen, with: answer) {
+                out += answer
+            } else {
+                out += gap.map(\.text)
             }
-            let besideDispute = (s > 0 && slots[s - 1].disputed) || (ms < slots.count && slots[ms].disputed)
-            if !answered && besideDispute && answer.count <= 2 { out += answer }
             if ms < slots.count { out.append(slots[ms].disputed ? words[mw] : slots[ms].text) }
             s = ms + 1
             w = mw + 1
         }
         return out.filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
+    /// A vote for the first token of a shorter word can erase the rest
+    /// of a phrase at a sentence boundary. Preserve the complete reading
+    /// if the substitute shares its opening but loses at least half the
+    /// letters. Acronyms and numbers may legitimately be much shorter.
+    private static func clipsEnding(_ phrase: [String], with answer: [String]) -> Bool {
+        guard answer.count == 1, phrase.count > 1, let last = phrase.last,
+              TextCleaner.endsSentence(last), let word = answer.first,
+              word.contains(where: \.isLowercase), !word.contains(where: \.isNumber) else { return false }
+        let start = key(phrase[0]), replacement = key(word)
+        return start.count >= 3 && replacement.hasPrefix(start)
+            && replacement.count * 2 <= key(phrase.joined()).count
     }
 
     private enum Piece {
@@ -73,8 +106,6 @@ struct Disagreements {
     private(set) var choiceCount = 0
     private var pieces: [Piece] = []
 
-    /// Standalone hesitation fillers A drops that B sometimes preserves.
-    private static let fillers: Set<String> = ["um", "uh", "uhm", "uhh", "umm", "ah", "eh", "er", "erm", "hmm", "mm", "mhm"]
 
     /// Words after a lowercase continuation boundary where a mid-clip period is genuinely spurious.
     private static let midClauseContinuationWords: Set<String> = [
@@ -98,7 +129,9 @@ struct Disagreements {
         terms: [String],
         contextTerms: [String] = [],
         baseHasNativePunctuation: Bool = true,
-        qwenHadContext: Bool = false
+        qwenHadContext: Bool = false,
+        removeFillers: Bool = true,
+        collapseStutters: Bool = true
     ) {
         let cleanA = TextCleaner.repairMidWordPunctuation(a)
         let cleanB = TextCleaner.repairMidWordPunctuation(b)
@@ -110,19 +143,27 @@ struct Disagreements {
         var lastEmittedWord: String?
 
         for (mi, mj) in pairs + [(aWords.count, bWords.count)] {
-            var gapB: [String] = []
-            for k in j..<mj {
-                let key = Self.key(bWords[k])
-                let previous = gapB.last.map(Self.key) ?? (k > 0 ? Self.key(bWords[k - 1]) : nil)
-                if key.isEmpty || Self.fillers.contains(key) || key == previous { continue }
-                gapB.append(bWords[k])
+            func heard(_ span: ArraySlice<String>) -> [String] {
+                span.indices.compactMap { i in
+                    let word = span[i]
+                    let previous = i > span.startIndex ? span[i - 1] : lastEmittedWord
+                    guard !Self.key(word).isEmpty,
+                          !(removeFillers && TextCleaner.isFiller(word, after: previous)) else { return nil }
+                    return word
+                }
             }
-            let gapA = aWords[i..<mi].filter { !Self.key($0).isEmpty }
+            let gapA = heard(aWords[i..<mi])
+            let gapB = heard(bWords[j..<mj])
             if !gapA.isEmpty && !gapB.isEmpty && Numbers.same(gapA, gapB) {
                 // "twenty thirty-two" and "2032" agree: keep the form with digits.
                 let chosen = Numbers.digits(gapA) > Numbers.digits(gapB) ? Array(gapA) : gapB
-                pieces += chosen.map(Piece.word)
-                lastEmittedWord = chosen.last
+                var numbered = chosen
+                if let last = numbered.last, Self.trailingPunct(last).isEmpty,
+                   let mark = gapB.last?.last, ".?!".contains(mark) {
+                    numbered[numbered.count - 1].append(mark)
+                }
+                pieces += numbered.map(Piece.word)
+                lastEmittedWord = numbered.last
             } else if !gapA.isEmpty && !gapB.isEmpty && Self.sameJoinedLetters(gapA, gapB) {
                 // Hyphenated / split-compound agreement ("on-device" vs "on device,", "built-in" vs "built in"):
                 // avoid an unnecessary LLM call and prefer the hyphenated compound without spurious mid-phrase comma.
@@ -145,7 +186,20 @@ struct Disagreements {
                 }
                 pieces += chosen.map(Piece.word)
                 lastEmittedWord = chosen.last
-            } else if !gapA.isEmpty || !gapB.isEmpty {
+            } else if gapA.isEmpty || gapB.isEmpty {
+                // Only one recognizer heard these words. Silence from the
+                // other isn't evidence against them (especially at an edge
+                // or between repeated phrases). Keep the audio evidence
+                // even when the text model is unavailable or stops early.
+                let words = gapB.isEmpty ? gapA : gapB
+                let restart = collapseStutters && Self.isRestart(
+                    words, previous: lastEmittedWord, next: mj < bWords.count ? bWords[mj] : nil
+                )
+                if !restart, !words.isEmpty {
+                    pieces += words.map(Piece.word)
+                    lastEmittedWord = words.last
+                }
+            } else {
                 if qwenHadContext, !gapA.isEmpty, !gapB.isEmpty,
                    let canonicalB = Self.canonicalContextMatch(gapB: gapB, gapA: Array(gapA), contextTerms: contextTerms)
                 {
@@ -163,8 +217,8 @@ struct Disagreements {
                 let nextWordLowerA = nextWordA?
                     .trimmingCharacters(in: CharacterSet(charactersIn: ".,?!;:\"'()"))
                     .lowercased() ?? ""
-                let nextIsDroppedFillerB = (mj + 1 < bWords.count) && Self.fillers.contains(Self.key(bWords[mj + 1]))
-                let word = Self.chooseAgreedWord(
+                let nextIsDroppedFillerB = removeFillers && mj + 1 < bWords.count && TextCleaner.isFiller(bWords[mj + 1])
+                var word = Self.chooseAgreedWord(
                     a: aWords[mi],
                     b: bWords[mj],
                     prevWord: lastEmittedWord,
@@ -172,10 +226,26 @@ struct Disagreements {
                     nextStartsUpperA: nextStartsUpperA,
                     nextWordLowerA: nextWordLowerA,
                     nextIsDroppedFillerB: nextIsDroppedFillerB,
+                    aContinues: mi + 1 < aWords.count,
                     isNearEnd: mj >= bWords.count - 2,
                     isMidClip: mj < bWords.count - 1,
                     baseHasNativePunctuation: baseHasNativePunctuation
                 )
+                // A single question mark needn't override an explicit
+                // statement in the other reading. Both sides can be wrong.
+                if word.hasSuffix("?"), aWords[mi].hasSuffix("?") != bWords[mj].hasSuffix("?") {
+                    let start = bWords[..<mj].lastIndex(where: TextCleaner.endsSentence).map { $0 + 1 } ?? 0
+                    if DictationPolish.isStatement(bWords[start...mj]) {
+                        word = String(word.dropLast()) + "."
+                    }
+                }
+                // The continuous reading spans the pause. Trust its boundary
+                // only when both sides agree on the next connecting word.
+                if word.hasSuffix("?"), !TextCleaner.endsSentence(aWords[mi]),
+                   nextIsLowerA, mj + 1 < bWords.count, Self.key(bWords[mj + 1]) == nextWordLowerA,
+                   ["the", "a", "an", "whether", "if", "to", "and", "of"].contains(Self.key(word)) {
+                    word.removeLast()
+                }
                 pieces.append(.word(word))
                 lastEmittedWord = word
             }
@@ -183,6 +253,24 @@ struct Disagreements {
             j = mj + 1
         }
         markNearMisses(terms: terms, contextTerms: contextTerms, qwenHadContext: qwenHadContext)
+    }
+
+    /// A second attempt at a phrase, heard by just one recognizer:
+    /// "if [they if] the tests" or "prompt [the prompt] me". Only a
+    /// short function-word fragment can be abandoned this way.
+    private static func isRestart(_ words: [String], previous: String?, next: String?) -> Bool {
+        guard (2...3).contains(words.count), let previous, let next,
+              !([previous] + words).contains(where: { $0.last.map { "?!".contains($0) } == true }) else { return false }
+        let fragments: Set<String> = ["a", "an", "the", "my", "your", "our", "i", "we", "they", "it", "to"]
+        let keys = words.map(key)
+        // An ASR window can end between an abandoned subject and its
+        // restart, e.g. "if they. If the jobs finish...".
+        let subjectRestart = ["if", "when", "because", "unless", "while"].contains(key(previous))
+            && keys.last == key(previous) && !previous.hasSuffix(".")
+        guard subjectRestart || !([previous] + words).contains(where: { $0.hasSuffix(".") }) else { return false }
+        let again = keys.last == key(previous) && keys.dropLast().allSatisfy(fragments.contains)
+        let before = keys.first == key(next) && keys.dropFirst().allSatisfy(fragments.contains)
+        return again || before
     }
 
     private static func canonicalContextMatch(gapB: [String], gapA: [String], contextTerms: [String]) -> [String]? {
@@ -227,6 +315,7 @@ struct Disagreements {
         nextStartsUpperA: Bool,
         nextWordLowerA: String,
         nextIsDroppedFillerB: Bool,
+        aContinues: Bool,
         isNearEnd: Bool,
         isMidClip: Bool,
         baseHasNativePunctuation: Bool
@@ -259,7 +348,7 @@ struct Disagreements {
         }
 
         // 2. Choose leading/trailing punctuation.
-        let leadB = String(safeB.prefix(while: { !$0.isLetter && !$0.isNumber }))
+        let leadB = String(safeB.prefix(while: { !$0.isLetter && !$0.isNumber && $0 != "." }))
         let trailA = trailingPunct(safeA)
         var trailB = trailingPunct(safeB)
         let lowerCore = coreB.lowercased()
@@ -267,13 +356,22 @@ struct Disagreements {
         // Mid-clip period truncation guard: only drop B's period on dangling function words
         // ("to.", "we.") or tight mid-clause continuations; never downgrade B's clean sentence
         // break to A's comma splice ("hour or so. Previously" must stay a period).
-        if isMidClip && trailB == "." && !".?!".contains(trailA) {
+        if aContinues != isMidClip {
+            // Only the longer reading knows whether this was a break.
+            // "Check the backup." / "Check the backup before leaving."
+            if aContinues { trailB = trailA }
+        } else if trailA == "?" && (trailB == "." || trailB.isEmpty) {
+            trailB = "?"
+        } else if !isMidClip && trailB.isEmpty && [".", "!"].contains(trailA) {
+            trailB = trailA
+        } else if isMidClip && trailB == "." && ![".", "?", "!"].contains(trailA) {
             if commaProneFunctionWords.contains(lowerCore)
                 || (baseHasNativePunctuation && nextIsLowerA && midClauseContinuationWords.contains(nextWordLowerA))
             {
                 trailB = ""
             }
-        } else if isMidClip && trailA == "." && trailB == "," && nextStartsUpperA && !commaProneFunctionWords.contains(lowerCore) {
+        } else if isMidClip && trailA == "." && (trailB == "," || trailB.isEmpty) &&
+                    nextStartsUpperA && !commaProneFunctionWords.contains(lowerCore) {
             // Preserve A's clean sentence boundary when B slipped in a comma splice ("adding commas. We should").
             trailB = "."
         }
@@ -282,6 +380,12 @@ struct Disagreements {
         if trailB == "," && trailA.isEmpty {
             if commaProneFunctionWords.contains(lowerCore) || nextIsDroppedFillerB {
                 // Avoid orphaned filler commas like "now, um, seeing" -> "now seeing".
+                trailB = ""
+            } else if baseHasNativePunctuation && nextIsLowerA &&
+                        ["of", "to", "into", "onto", "out"].contains(nextWordLowerA) &&
+                        !["first", "second", "finally", "also", "now", "well", "so"].contains(lowerCore) {
+                // Keep a following particle or complement attached when
+                // only the second reading heard a pause ("log, out").
                 trailB = ""
             } else if baseHasNativePunctuation && (isNearEnd || prevWord == nil) {
                 // Parakeet Unified rarely misses real pauses near start/end; Qwen often inserts hesitation commas ("on device, dictation").
@@ -338,9 +442,7 @@ struct Disagreements {
                 let alternative = Self.ending(alternative, with: trailing), fallback = Self.ending(fallback, with: trailing)
                 if !alternative.isEmpty { a.append(alternative) }
                 if !fallback.isEmpty { b.append(fallback) }
-                slots += fallback.isEmpty
-                    ? [Slot(text: "", disputed: true, alternative: alternative)]
-                    : fallback.split(whereSeparator: \.isWhitespace).map { Slot(text: String($0), disputed: true, alternative: alternative) }
+                slots += fallback.split(whereSeparator: \.isWhitespace).map { Slot(text: String($0), disputed: true, alternative: alternative) }
                 disputedText += [alternative, fallback]
             case .homophoneHint(let heard, let candidate, let trailing):
                 disputed = true
@@ -364,6 +466,9 @@ struct Disagreements {
     /// Joins sentences into the final text, capitalizing the first letter.
     static func join(_ sentences: [String]) -> String {
         let joined = sentences.filter { !$0.isEmpty }.joined(separator: " ")
+        // The first token may be an exact, case-sensitive identifier.
+        let first = joined.prefix { !$0.isWhitespace }
+        if first.dropFirst().contains(where: \.isUppercase) { return joined }
         return joined.prefix(1).uppercased() + joined.dropFirst()
     }
 
@@ -408,6 +513,20 @@ struct Disagreements {
                    allowSingleEnglishHomophones: true
                )
             {
+                // A common noun following a modifier ("priority queue")
+                // is stronger evidence than a product name on screen. Only
+                // reconsider it where a name could stand on its own.
+                if range.lowerBound > 0 {
+                    let before = Self.key(run[range.lowerBound - 1])
+                    let nameContexts: Set<String> = [
+                        "using", "use", "install", "open", "run", "deploy", "launch", "configure",
+                        "to", "into", "from", "via", "with", "in", "on", "for", "called", "named",
+                    ]
+                    if !nameContexts.contains(before) {
+                        index += range.upperBound
+                        continue
+                    }
+                }
                 let span = run[range].joined(separator: " ")
                 let trailing = span.last.map { ".,?!;:".contains($0) ? String($0) : "" } ?? ""
                 choiceCount += 1
@@ -424,7 +543,21 @@ struct Disagreements {
     }
 
     /// Longest common subsequence of the two key lists, as index pairs.
-    private static func match(_ a: [String], _ b: [String]) -> [(Int, Int)] {
+    static func match(_ a: [String], _ b: [String]) -> [(Int, Int)] {
+        guard !a.isEmpty, !b.isEmpty else { return [] }
+        // A long locked recording should not allocate a quadratic matrix.
+        // Swift's collection diff returns the same ordered common words.
+        if a.count > 1_000_000 / b.count {
+            let difference = b.difference(from: a) { !$0.isEmpty && $0 == $1 }
+            var removed = Set<Int>(), inserted = Set<Int>()
+            for change in difference {
+                switch change {
+                case .remove(let index, _, _): removed.insert(index)
+                case .insert(let index, _, _): inserted.insert(index)
+                }
+            }
+            return Array(zip(a.indices.filter { !removed.contains($0) }, b.indices.filter { !inserted.contains($0) }))
+        }
         var table = Array(repeating: Array(repeating: 0, count: b.count + 1), count: a.count + 1)
         for i in stride(from: a.count - 1, through: 0, by: -1) {
             for j in stride(from: b.count - 1, through: 0, by: -1) {

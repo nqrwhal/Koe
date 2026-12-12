@@ -2,55 +2,6 @@ import AppKit
 import AVFoundation
 import ServiceManagement
 
-private final class CaptureRelay {
-    private let lock = NSLock()
-    private var buffer: [[Float]] = []
-    private var session: LiveTranscription?
-    private var cancelled = false
-
-    func receive(_ chunk: [Float]) {
-        guard !chunk.isEmpty else { return }
-        let active: LiveTranscription? = lock.withLock {
-            if cancelled { return nil }
-            if let session { return session }
-            buffer.append(chunk)
-            return nil
-        }
-        active?.append(chunk)
-    }
-
-    func attach(_ session: LiveTranscription) {
-        let buffered: [[Float]]? = lock.withLock {
-            guard !cancelled else { return nil }
-            self.session = session
-            let out = buffer
-            buffer.removeAll()
-            return out
-        }
-        guard let buffered else {
-            Task { await session.cancel() }
-            return
-        }
-        for chunk in buffered {
-            session.append(chunk)
-        }
-    }
-
-    func currentSession() -> LiveTranscription? {
-        lock.withLock { session }
-    }
-
-    func cancel() -> LiveTranscription? {
-        lock.withLock {
-            cancelled = true
-            buffer.removeAll()
-            let active = session
-            session = nil
-            return active
-        }
-    }
-}
-
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -58,8 +9,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let pasteLastItem = NSMenuItem(title: "Paste Last Dictation", action: #selector(pasteLast), keyEquivalent: "")
     private let pasteLastRawItem = NSMenuItem(title: "Paste Last Verbatim (Raw)", action: #selector(pasteLastRaw), keyEquivalent: "")
     private let recentMenu = NSMenu(title: "Recent Dictations")
-    private let hybridModeItem = NSMenuItem(title: "Mode: Balanced Hybrid (~2.4 GB)", action: #selector(selectHybridMode), keyEquivalent: "")
-    private let aneModeItem = NSMenuItem(title: "Mode: ANE Solo (~60 MB)", action: #selector(selectANEMode), keyEquivalent: "")
+    private let hybridModeItem = NSMenuItem(title: "Mode: Hybrid", action: #selector(selectHybridMode), keyEquivalent: "")
+    private let aneModeItem = NSMenuItem(title: "Mode: ANE Solo", action: #selector(selectANEMode), keyEquivalent: "")
     private let loginItem = NSMenuItem(title: "Launch at Login", action: #selector(toggleLogin), keyEquivalent: "")
     private let recordingsItem = NSMenuItem(title: "Save Recordings for Tuning", action: #selector(toggleRecordings), keyEquivalent: "")
 
@@ -79,10 +30,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastSyncError: String?
     private var modelLoad: Task<Void, Never>?
     private var recording = false
-    private var captureRelay: CaptureRelay?
-    private var startLiveTask: Task<Void, Never>?
+    private var captureFeed: LiveTranscription.Audio.Continuation?
+    private var startLiveTask: Task<(LiveTranscription, DictationContext), Never>?
     private var finishTailTask: Task<Void, Never>?
-    private var captureContextTask: Task<DictationContext, Never>?
+    private var previousSession: Task<Void, Never>?
+    private var pendingSessions = 0
+    private var sampleBusy = false
+    private lazy var voiceSamples = VoiceSamplesSession(
+        canBegin: { [weak self] in
+            guard let self else { return false }
+            return !self.recording && self.pendingSessions == 0 && !self.isSyncingModels
+        },
+        onRecordingChanged: { [weak self] busy in
+            guard let self else { return }
+            self.sampleBusy = busy
+            self.hotkey.isSuspended = busy
+            if !busy && self.pendingModelSync { self.scheduleModelSync() }
+        },
+        transcribe: { [weak self] samples in
+            guard let self else { throw CancellationError() }
+            let opts = self.settings.snapshot()
+            let outcome = try await self.pipeline.replay(samples, options: opts)
+            return outcome.result.text
+        }
+    )
+    private var resumedDuringTail = false
+    private var recordingOptions = TuningOptions()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMainMenu()
@@ -94,9 +67,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             history: history,
             pipeline: pipeline,
             hotkey: hotkey,
+            voiceSamples: voiceSamples,
             onPasteHistory: { [weak self] text in
-                guard let self else { return }
-                Paster.paste(text, spacing: self.settings.spacingMode)
+                self?.pasteSavedText(text)
             },
             onModelReloadRequested: { [weak self] in
                 self?.scheduleModelSync()
@@ -127,6 +100,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         hotkey.onRelease = { [unowned self] in finishRecording() }
         hotkey.onCancel = { [unowned self] in cancelRecording() }
+        hotkey.onShortTap = { [unowned self] in
+            if resumedDuringTail { finishRecording() } else { cancelRecording() }
+        }
         hotkey.onPasteLast = { [unowned self] in pasteLast() }
 
         recorder.onLevel = { [unowned self] level in
@@ -135,13 +111,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         AVCaptureDevice.requestAccess(for: .audio) { _ in }
         installHotkeyWhenTrusted()
+        // Avoid spending the first context deadline reading the dictionary.
+        Task.detached { _ = Vocabulary.isDictionaryWord("dictionary") }
         scheduleModelSync()
 
         // Bring the GPU and Neural Engine back up after sleep, before the next key press.
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [unowned self] _ in
-            Task { await self.pipeline.warmUp() }
+            Task { @MainActor in
+                guard !self.recording, !self.sampleBusy, self.pendingSessions == 0, self.modelLoad == nil else { return }
+                let warm = Task { await self.pipeline.warmUp() }
+                self.previousSession = warm
+                await warm.value
+            }
         }
     }
 
@@ -155,193 +138,175 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: Dictation
 
     private func startRecording() {
-        guard !recording, finishTailTask == nil else { return }
-        let relay = CaptureRelay()
-        captureRelay = relay
-        recorder.onCapture = { relay.receive($0) }
+        if recording, let tail = finishTailTask {
+            // A quick re-press during hangover means the speaker is continuing.
+            captureFeed?.yield(.released(false))
+            resumedDuringTail = true
+            tail.cancel()
+            finishTailTask = nil
+            hud.show(.listening)
+            return
+        }
+        guard !recording, !sampleBusy else { return }
+        // One ordered stream from the very first audio callback, including
+        // pre-roll, even while the AX request or a prior dictation drains.
+        let (input, feed) = LiveTranscription.Audio.makeStream()
+        recorder.onCapture = { if !$0.isEmpty { feed.yield(.samples($0)) } }
 
         do {
             try recorder.start()
         } catch {
-            captureRelay = nil
+            feed.finish()
+            recorder.onCapture = { _ in }
             setStatus("Microphone unavailable")
             return
         }
 
+        captureFeed = feed
+        resumedDuringTail = false
         recording = true
         let opts = settings.snapshot()
-        let frontName = NSWorkspace.shared.frontmostApplication?.localizedName
+        recordingOptions = opts
+        let front = NSWorkspace.shared.frontmostApplication
+        let frontName = front?.localizedName
+        let frontPID = front?.processIdentifier
         let recentTexts = Array(
             history.entries
-                .filter { Date().timeIntervalSince($0.timestamp) <= 600 && (frontName == nil || $0.appName == frontName) }
+                .filter { Date().timeIntervalSince($0.timestamp) <= 600 && frontName != nil && $0.appName == frontName }
                 .prefix(3)
                 .map(\.text)
         )
-        let contextTask: Task<DictationContext, Never>
-        if opts.contextAwarenessEnabled {
-            let includeScreen = opts.screenContextEnabled
-            contextTask = Task.detached(priority: .userInitiated) {
-                ContextCapture.capture(recentDictations: recentTexts, includeScreenContext: includeScreen)
-            }
-        } else {
-            contextTask = Task { .empty }
+        let previous = previousSession
+        let loading = modelLoad
+        startLiveTask = Task { [pipeline] in
+            let ctx = await Self.boundedContext(
+                recent: recentTexts, screen: opts.screenContextEnabled,
+                expectedPID: frontPID, metadataOnly: !opts.contextAwarenessEnabled
+            )
+            self.settingsWindow?.updateLastContext(opts.contextAwarenessEnabled ? ctx : .empty)
+            // The stateful recognizer is shared. A second key press starts
+            // capturing immediately, but mustn't reset the first stream.
+            await previous?.value
+            await loading?.value
+            let session = await pipeline.startLive(options: opts, context: ctx, audio: (input, feed))
+            return (session, ctx)
         }
-        captureContextTask = contextTask
-
-        startLiveTask = Task { [weak self] in
-            guard let self else { return }
-            let ctx = await Self.boundedContext(from: contextTask, timeoutMs: 60)
-            await MainActor.run {
-                self.settingsWindow?.updateLastContext(ctx)
-            }
-            if let session = await self.pipeline.startLive(options: opts, context: ctx) {
-                relay.attach(session)
-            }
-        }
-        pipeline.wakeGPU()
+        if loading == nil { pipeline.wakeGPU() }
         setIcon(.recording)
         hud.show(.listening)
     }
 
-    private static func boundedContext(from task: Task<DictationContext, Never>, timeoutMs: Int) async -> DictationContext {
-        await withTaskGroup(of: DictationContext?.self) { group in
-            group.addTask { await task.value }
-            group.addTask {
-                try? await Task.sleep(for: .milliseconds(timeoutMs))
-                return nil
-            }
-            if let first = await group.next(), let ctx = first {
-                group.cancelAll()
-                return ctx
-            }
-            group.cancelAll()
-            return .empty
+    private static func boundedContext(
+        recent: [String], screen: Bool, expectedPID: pid_t?, placementOnly: Bool = false, metadataOnly: Bool = false
+    ) async -> DictationContext {
+        // AX can block inside an uncooperative app. A task group would wait
+        // for its cancelled child at scope exit, defeating the deadline.
+        let (stream, result) = AsyncStream<DictationContext>.makeStream()
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(placementOnly ? 35 : 60)) {
+            result.finish()
         }
+        Task.detached(priority: .userInitiated) {
+            result.yield(ContextCapture.capture(
+                recentDictations: recent, includeScreenContext: screen, placementOnly: placementOnly,
+                expectedPID: expectedPID, metadataOnly: metadataOnly,
+                onFocused: { result.yield($0) }
+            ))
+            result.finish()
+        }
+        var context = DictationContext.empty
+        context.processID = expectedPID
+        for await snapshot in stream where snapshot.processID == expectedPID { context = snapshot }
+        return context
     }
 
     private func finishRecording() {
         guard recording, finishTailTask == nil else { return }
         hud.show(.transcribing)
         let released = Date()
-        let opts = settings.snapshot()
+        captureFeed?.yield(.released(true))
+        let opts = recordingOptions
 
         finishTailTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            let baseMs = max(80, opts.releaseTailMs)
-            try? await Task.sleep(for: .milliseconds(baseMs))
-            var extraMs = 0
-            if opts.adaptiveReleaseTail {
-                for _ in 0..<3 {
-                    guard !Task.isCancelled, self.recorder.hasActiveTailSpeech() else { break }
-                    try? await Task.sleep(for: .milliseconds(50))
-                    extraMs += 50
-                }
-            }
-            if extraMs > 0 {
-                log.info("extended release tail by \(extraMs, privacy: .public)ms for trailing speech")
-            }
+            await self.recorder.waitForTail(milliseconds: opts.releaseTailMs, adaptive: opts.adaptiveReleaseTail)
             guard !Task.isCancelled, self.recording else { return }
+            self.pendingSessions += 1
+            self.previousSession = self.finishTailTask
             self.finishTailTask = nil
 
             let samples = self.recorder.stop()
-            let rate = self.recorder.sampleRate
-            let relay = self.captureRelay
+            self.captureFeed = nil
+            self.recorder.onCapture = { _ in }
+            let duration = Double(samples.count) / self.recorder.sampleRate
             let liveStart = self.startLiveTask
-            let ctxTask = self.captureContextTask
-            self.captureRelay = nil
             self.startLiveTask = nil
-            self.captureContextTask = nil
             self.recording = false
             self.setIcon(self.ready ? .idle : .loading)
 
+            var heldForReview = false
+            defer {
+                self.sessionEnded()
+                if heldForReview && !self.recording && self.pendingSessions == 0 { self.hud.showSavedNotice() }
+            }
+            guard let (session, ctx) = await liveStart?.value else { return }
             do {
-                await self.modelLoad?.value
-                _ = await liveStart?.value
-                let ctx = await Self.boundedContext(from: ctxTask ?? Task { .empty }, timeoutMs: 20)
-                self.settingsWindow?.updateLastContext(ctx)
-                let session = relay?.cancel()
-
-                let text: String
-                let rawText: String
-                let baseText: String
-                let qwenText: String?
-                let route: String
-                let baseMsElapsed: Int
-                let qwenMs: Int
-                let fuseMs: Int
-                let segments: Int
-                let modelSummary: String
-                let tailMs: Int
-                let wasSelectionRewrite: Bool
-                let contextTermsUsed: [String]
-
-                if let session {
-                    let outcome = try await session.finish(samples)
-                    text = outcome.text
-                    let rawParts = outcome.segments.map(\.rawText).filter { !$0.isEmpty }
-                    rawText = rawParts.isEmpty ? outcome.text : rawParts.joined(separator: " ")
-                    baseText = outcome.segments.map(\.baseText).joined(separator: " ")
-                    let qParts = outcome.segments.compactMap(\.qwenText).filter { !$0.isEmpty }
-                    qwenText = qParts.isEmpty ? nil : qParts.joined(separator: " ")
-                    route = outcome.segments.last?.route ?? "none"
-                    baseMsElapsed = outcome.segments.map(\.baseMs).reduce(0, +)
-                    qwenMs = outcome.segments.map(\.qwenMs).reduce(0, +)
-                    fuseMs = outcome.segments.map(\.fuseMs).reduce(0, +)
-                    segments = outcome.segments.count
-                    modelSummary = outcome.segments.last?.modelSummary ?? opts.baseModel.shortName
-                    tailMs = outcome.tailMs
-                    wasSelectionRewrite = outcome.segments.count == 1 && (outcome.segments.first?.wasSelectionRewrite ?? false)
-                    contextTermsUsed = Array(Set(outcome.segments.flatMap(\.contextTermsUsed))).sorted()
+                let outcome = try await session.finish(samples)
+                let result = outcome.result
+                guard !result.text.isEmpty else { return }
+                // The caret can move during a long dictation or while a
+                // previous paste drains. Never use the old selection blindly.
+                var current = await Self.boundedContext(
+                    recent: [], screen: false, expectedPID: ctx.processID,
+                    placementOnly: true, metadataOnly: !opts.contextAwarenessEnabled
+                )
+                let targetChanged = ctx.processID.map { NSWorkspace.shared.frontmostApplication?.processIdentifier != $0 } ?? false
+                let failedEdit = opts.selectionCommandsEnabled && opts.postProcessingMode != .off &&
+                    !result.wasSelectionRewrite &&
+                    SelectionCommandDetector.looksLikeCommand(result.rawText, selectedText: ctx.selectedText)
+                let canPaste = !targetChanged && !failedEdit && ctx.canInsert(in: current, rewriting: result.wasSelectionRewrite)
+                // The placement check does not re-read the window title.
+                // Keep its code-file hint only within the same focused field.
+                if canPaste, ctx.focus != nil, ctx.isCodeEditor { current.isCodeEditor = true }
+                let spacing: SpacingMode = result.wasSelectionRewrite ? .none : opts.spacingMode
+                let placed = self.pipeline.place(result, at: current)
+                if canPaste {
+                    Paster.paste(placed, spacing: spacing, context: current)
                 } else {
-                    let r = try await self.pipeline.transcribe(samples, dictationContext: ctx, options: opts)
-                    text = r.text
-                    rawText = r.rawText
-                    baseText = r.baseText
-                    qwenText = r.qwenText
-                    route = r.route
-                    baseMsElapsed = r.baseMs
-                    qwenMs = r.qwenMs
-                    fuseMs = r.fuseMs
-                    segments = 1
-                    modelSummary = r.modelSummary
-                    tailMs = Int(Date().timeIntervalSince(released) * 1000)
-                    wasSelectionRewrite = r.wasSelectionRewrite
-                    contextTermsUsed = r.contextTermsUsed
+                    log.info("Automatic paste withheld after a focus or selection change or unavailable edit")
                 }
-
-                let audioFile = Recordings.save(samples, sampleRate: rate, transcript: text)
-                self.hud.hide()
-                guard !text.isEmpty else { return }
-
-                let pasteSpacing: SpacingMode = wasSelectionRewrite ? .none : opts.spacingMode
-                Paster.paste(text, spacing: pasteSpacing, context: opts.contextAwarenessEnabled ? ctx : nil)
-
-                let audioSeconds = Double(samples.count) / rate
+                // Keep sensitive dictations out of history, saved recordings,
+                // and the next request's vocabulary.
+                guard !ctx.isSensitiveField, !current.isSensitiveField else { return }
+                heldForReview = !canPaste
+                let pasteMs = Int(Date().timeIntervalSince(released) * 1000)
+                let text = canPaste ? placed : result.text
+                // Last Captured Context can show all candidates in memory.
+                // Keep unrelated material from the window out of History.
+                let usedTerms = result.contextTermsUsed.filter { text.contains($0) }
+                let audioFile = Recordings.save(samples, sampleRate: self.recorder.sampleRate, transcript: text)
                 let entry = HistoryEntry(
                     text: text,
-                    rawText: rawText,
-                    baseText: baseText,
-                    qwenText: qwenText,
-                    route: route,
-                    durationSeconds: audioSeconds,
-                    tailMs: tailMs,
-                    baseMs: baseMsElapsed,
-                    qwenMs: qwenMs,
-                    fuseMs: fuseMs,
-                    segments: segments,
-                    modelSummary: modelSummary,
+                    rawText: result.qwenText.flatMap { $0.isEmpty ? nil : $0 } ?? result.baseText,
+                    baseText: result.baseText,
+                    qwenText: result.qwenText,
+                    route: result.route,
+                    durationSeconds: duration,
+                    tailMs: pasteMs,
+                    baseMs: result.baseMs,
+                    qwenMs: result.qwenMs,
+                    fuseMs: result.fuseMs,
+                    cleanupMs: result.cleanupMs,
+                    segments: outcome.segments,
+                    modelSummary: result.modelSummary,
                     audioFilename: audioFile,
                     appName: ctx.appName,
-                    contextTerms: contextTermsUsed.isEmpty ? nil : contextTermsUsed,
-                    selectedText: ctx.selectedText.isEmpty ? nil : ctx.selectedText,
+                    contextTerms: usedTerms.isEmpty ? nil : usedTerms,
+                    selectedText: canPaste && result.wasSelectionRewrite ? ctx.selectedText : nil,
                     wasContextUsed: opts.contextAwarenessEnabled && ctx.hasAnyTextContext
                 )
                 self.history.append(entry)
-
-                let pasteMs = Int(Date().timeIntervalSince(released) * 1000)
-                log.info("\(audioSeconds, format: .fixed(precision: 1), privacy: .public)s audio → \(pasteMs, privacy: .public)ms to paste; \(segments, privacy: .public) seg(s), \(route, privacy: .public)")
+                log.info("\(duration, format: .fixed(precision: 1), privacy: .public)s audio → \(pasteMs, privacy: .public)ms to paste; \(outcome.segments, privacy: .public) seg(s), \(result.route, privacy: .public)")
             } catch {
-                self.hud.hide()
                 log.error("transcription failed: \(error, privacy: .public)")
             }
         }
@@ -351,22 +316,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard recording else { return }
         finishTailTask?.cancel()
         finishTailTask = nil
-        captureContextTask?.cancel()
-        captureContextTask = nil
         _ = recorder.stop()
-        let relay = captureRelay
+        captureFeed = nil
+        recorder.onCapture = { _ in }
         let liveStart = startLiveTask
-        captureRelay = nil
         startLiveTask = nil
-        Task {
-            _ = await liveStart?.value
-            if let session = relay?.cancel() {
-                await session.cancel()
-            }
+        pendingSessions += 1
+        previousSession = Task {
+            if let (session, _) = await liveStart?.value { await session.cancel() }
+            sessionEnded()
         }
         recording = false
         setIcon(ready ? .idle : .loading)
         hud.hide()
+    }
+
+    private func sessionEnded() {
+        pendingSessions -= 1
+        guard !recording, pendingSessions == 0 else { return }
+        previousSession = nil
+        hud.hide()
+        if pendingModelSync { scheduleModelSync() }
     }
 
     // MARK: Setup & Sync
@@ -394,7 +364,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func scheduleModelSync() {
         pendingModelSync = true
-        guard !isSyncingModels else { return }
+        guard !isSyncingModels, !recording, !sampleBusy, pendingSessions == 0 else { return }
         isSyncingModels = true
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -544,6 +514,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         historyItem.target = self
         menu.addItem(historyItem)
 
+        let samplesItem = NSMenuItem(title: "Voice Samples…", action: #selector(openVoiceSamples), keyEquivalent: "")
+        samplesItem.target = self
+        menu.addItem(samplesItem)
+
         let vocabItem = NSMenuItem(title: "Vocabulary & Replacements…", action: #selector(openVocabulary), keyEquivalent: "")
         vocabItem.target = self
         menu.addItem(vocabItem)
@@ -636,6 +610,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settingsWindow?.open(tab: .history)
     }
 
+    @objc private func openVoiceSamples() {
+        settingsWindow?.open(tab: .voiceSamples)
+    }
+
     @objc private func openVocabulary() {
         settingsWindow?.open(tab: .vocabulary)
     }
@@ -650,12 +628,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func pasteLast() {
         guard let latest = history.entries.first else { return }
-        Paster.paste(latest.text, spacing: settings.spacingMode)
+        pasteSavedText(latest.text)
     }
 
     @objc private func pasteLastRaw() {
         guard let raw = history.entries.first?.rawText?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return }
-        Paster.paste(raw, spacing: settings.spacingMode)
+        pasteSavedText(raw)
+    }
+
+    private func pasteSavedText(_ text: String) {
+        let spacing = settings.spacingMode
+        let metadataOnly = !settings.contextAwarenessEnabled || spacing != .smart
+        let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        Task {
+            let current = await Self.boundedContext(
+                recent: [], screen: false, expectedPID: pid, placementOnly: true, metadataOnly: metadataOnly
+            )
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+            Paster.paste(text, spacing: spacing, context: current)
+        }
     }
 
     @objc private func copyHistoryEntry(_ sender: NSMenuItem) {

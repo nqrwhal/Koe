@@ -19,6 +19,7 @@ import argparse
 import json
 import math
 import os
+import plistlib
 import random
 import re
 import shutil
@@ -26,6 +27,7 @@ import statistics
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import wave
@@ -183,7 +185,7 @@ def mix_noise(clean_wav: Path, noisy_wav: Path, snr_db: float, profile: str, see
     trail = 5120
     padded = [0.0] * lead + [float(x) for x in clean] + [0.0] * trail
 
-    # Measure active speech RMS on clean samples above 2% of peak.
+    # Preserve the existing test level by taking RMS over samples above 350 PCM units.
     active = [float(x) for x in clean if abs(x) > 350] or [float(x) for x in clean]
     speech_rms = math.sqrt(sum(x * x for x in active) / max(1, len(active)))
     if speech_rms < 50.0:
@@ -325,6 +327,8 @@ def run_koe_manifest(cases: list[dict[str, Any]], extra_args: list[str], tag: st
                 results[obj["id"]] = obj
         except json.JSONDecodeError:
             continue
+    if len(results) != len(cases) or set(results) != {case["id"] for case in cases}:
+        raise RuntimeError(f"Incomplete Koe results for {tag}: expected {len(cases)}, got {len(results)}")
     return results
 
 
@@ -1186,15 +1190,18 @@ def run_ablation(args: argparse.Namespace) -> int:
         ("S4b_terms_8bit", ["--mode", "hybrid", "--qwen-asr", "0.6b-8bit", "--fuser", "qwen3-1.7b", "--context-mode", "terms", "--post", "auto"]),
         ("S5_fuser_0.8b", ["--mode", "hybrid", "--qwen-asr", "0.6b-4bit", "--fuser", "qwen3.5-0.8b", "--context-mode", "full", "--post", "auto"]),
         ("S6_fuser_0.6b", ["--mode", "hybrid", "--qwen-asr", "0.6b-4bit", "--fuser", "qwen3-0.6b", "--context-mode", "full", "--post", "auto"]),
+        ("S7_no_context", ["--mode", "hybrid", "--qwen-asr", "1.7b-8bit", "--fuser", "qwen3-4b", "--no-context", "--post", "auto"]),
+        ("S7_quality", ["--mode", "hybrid", "--qwen-asr", "1.7b-8bit", "--fuser", "qwen3-4b", "--context-mode", "terms", "--post", "auto"]),
     ]
 
     ablation: dict[str, Any] = {"case_count": len(combined), "stages": {}}
     baseline_res: dict[str, dict[str, Any]] | None = None
 
     for name, cli_flags in stages:
-        # Respect per-case toggles only when context is enabled (keep Track 4 sensitive/no-context tests intact);
-        # for context-off stages force use_context=False so S0/S1 stay strictly context-free except Track 4 guardrails.
-        res = run_koe_manifest(combined, cli_flags, f"ablation_{name}")
+        if args.presets_only and name not in {"S2_terms", "S7_no_context", "S7_quality"}:
+            continue
+        tag = "presets" if args.presets_only else "ablation"
+        res = run_koe_manifest(combined, cli_flags, f"{tag}_{name}")
         if baseline_res is None:
             baseline_res = res
 
@@ -1206,6 +1213,7 @@ def run_ablation(args: argparse.Namespace) -> int:
         t6_summary = score_rule_cases(t6_truth, res, case_sensitive=False)
 
         latencies = [float(v.get("ms", 0.0)) for v in res.values()]
+        tails = [float(v["tail_ms"]) for v in res.values() if v.get("segments", 0)]
         footprints = [float(v.get("footprint_mb", 0.0)) for v in res.values()]
         mlx_mbs = [float(v.get("mlx_active_mb", 0.0)) for v in res.values()]
 
@@ -1221,6 +1229,8 @@ def run_ablation(args: argparse.Namespace) -> int:
             "t6_scenarios": f"{t6_summary['passed']}/{t6_summary['total']}",
             "median_ms": round(statistics.median(latencies), 1) if latencies else 0.0,
             "p95_ms": round(percentile(latencies, 0.95), 1),
+            "tail_median_ms": statistics.median(tails) if tails else None,
+            "tail_p95_ms": percentile(tails, 0.95) if tails else None,
             "peak_footprint_mb": int(max(footprints)) if footprints else 0,
             "mlx_active_mb": int(statistics.median(mlx_mbs)) if mlx_mbs else 0,
             "t5_details": t5_summary["details"],
@@ -1239,9 +1249,51 @@ def run_ablation(args: argparse.Namespace) -> int:
             flush=True,
         )
 
-    out_path = RESULTS_DIR / "ablation_eval.json"
+    out_path = RESULTS_DIR / ("presets_eval.json" if args.presets_only else "ablation_eval.json")
     out_path.write_text(json.dumps(ablation, indent=2))
     print(f"\nSaved full ablation matrix to {out_path}")
+    return 0
+
+
+def run_native() -> int:
+    """Exercise real AX fields with the signed app. No audio or clipboard access."""
+    bundle_id = "local.koe.testfixture"
+    expected = {
+        "caret": dict(hasCaret=True, beforeChars=8, afterChars=22, selectedChars=0, isCodeEditor=True),
+        "selection": dict(hasCaret=True, beforeChars=8, afterChars=6, selectedChars=16, isCodeEditor=True),
+        "oversize": dict(selectionUnavailable=True, selectedChars=0, sameTarget=False),
+        "secure": dict(isSensitive=True, hasCaret=False, beforeChars=0, afterChars=0,
+                       selectedChars=0, screenChars=0, termCount=0),
+    }
+    with tempfile.TemporaryDirectory(prefix="koe-fields-") as tmp:
+        app = Path(tmp) / "KoeFocusFixture.app"
+        binary = app / "Contents" / "MacOS" / "KoeFocusFixture"
+        binary.parent.mkdir(parents=True)
+        (app / "Contents" / "Info.plist").write_bytes(plistlib.dumps(dict(
+            CFBundleName="Koe Focus Test", CFBundleExecutable=binary.name,
+            CFBundleIdentifier=bundle_id, CFBundlePackageType="APPL",
+        )))
+        subprocess.run(["xcrun", "swiftc", str(ROOT / "bench" / "FocusFixture.swift"), "-o", str(binary)], check=True)
+        subprocess.run(["codesign", "--force", "--sign", "-", str(app)], check=True)
+        print("Checking four temporary text fields. Keep the test window focused until it closes.", flush=True)
+        subprocess.run(["open", "-W", "-n", str(app)], check=True, timeout=30)
+        for name, fields in expected.items():
+            file = Path(tmp) / f"{name}.json"
+            if not file.exists():
+                raise RuntimeError(f"No {name} probe. Check that the test window kept focus.")
+            rows = json.loads(file.read_text())
+            checks = dict(trusted=True, bundleID=bundle_id, sameTarget=True, isSensitive=False,
+                          selectionUnavailable=False) | fields
+            if len(rows) != 3:
+                raise RuntimeError(f"Incomplete {name} probe")
+            for row in rows:
+                failures = [key for key, value in checks.items() if row.get(key) != value]
+                # The window title can also appear as an AX static label.
+                if row["screenChars"] > len("Example.swift"):
+                    failures.append("neighboring field exposure")
+                if failures:
+                    raise RuntimeError(f"Failed {name} probe on {', '.join(failures)}")
+            print(f"{name}: {len(rows)} checks passed")
     return 0
 
 
@@ -1250,16 +1302,21 @@ def main() -> int:
     parser.add_argument("--tracks", default="1,2,3,4", help="Comma-separated tracks to run (1..6)")
     parser.add_argument("--fuser", default="qwen3-1.7b", help="Fuser/LLM model ID (default: qwen3-1.7b)")
     parser.add_argument("--ablation", action="store_true", help="Run full incremental compute-vs-accuracy ablation matrix")
+    parser.add_argument("--presets-only", action="store_true", help="Compare Balanced Hybrid with High Accuracy and test High Accuracy without context")
+    parser.add_argument("--native", action="store_true", help="Briefly focus a test window and check Accessibility capture")
     args = parser.parse_args()
 
     if not KOE_BIN.exists():
         print(f"Missing Koe binary at {KOE_BIN}. Run ./build.sh --no-launch first.", file=sys.stderr)
         return 1
 
+    if args.native:
+        return run_native()
+
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     DATA_DIR.mkdir(parents=True, exist_ok=True)
 
-    if args.ablation:
+    if args.ablation or args.presets_only:
         return run_ablation(args)
 
     selected_tracks = {t.strip() for t in args.tracks.split(",") if t.strip()}

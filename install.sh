@@ -3,19 +3,21 @@
 #   curl -fsSL https://raw.githubusercontent.com/nqrwhal/Koe/main/install.sh | sh
 #
 #   KOE_INSTALL_DIR=…   install somewhere other than /Applications (or ~/Applications); doesn't launch
-#   KOE_VERSION=…       install a specific release tag (e.g. 0.6.0 or v0.6.0); defaults to latest
+#   KOE_VERSION=…       install a specific release tag (e.g. 0.7.0 or v0.7.0); defaults to latest
+#   KOE_PRESET=…        quality, balanced, or ane-solo. Updates keep your current models by default.
 #   KOE_ANE_ONLY=1      download only Neural Engine models (~715 MB) and use ANE Solo mode
-#   KOE_QWEN_ASR=…      second ASR variant in Hybrid mode (0.6b-4bit [default] or 0.6b-8bit)
-#   KOE_FUSER=…         fuser LLM (qwen3-0.6b, qwen3.5-0.8b, qwen3-1.7b, gemma4-e2b, gemma4-e4b)
+#   KOE_QWEN_ASR=…      second ASR variant in Hybrid mode (0.6b-4bit [default], 0.6b-8bit, 1.7b-8bit)
+#   KOE_FUSER=…         fuser LLM (qwen3-0.6b, qwen3.5-0.8b, qwen3-1.7b, qwen3-4b, gemma4-e2b, gemma4-e4b)
 #   KOE_SKIP_MODELS=1   skip the models now; Koe downloads them the first time it opens
 #   KOE_ZIP_URL=…       install from another Koe.zip (for testing a build)
 set -eu
 
+requested=${KOE_VERSION:-}
+requested=${requested#v}
 if [ -n "${KOE_ZIP_URL:-}" ]; then
     url="$KOE_ZIP_URL"
 elif [ -n "${KOE_VERSION:-}" ]; then
-    case "$KOE_VERSION" in v*) tag="$KOE_VERSION" ;; *) tag="v$KOE_VERSION" ;; esac
-    url="https://github.com/nqrwhal/Koe/releases/download/$tag/Koe.zip"
+    url="https://github.com/nqrwhal/Koe/releases/download/v$requested/Koe.zip"
 else
     url="https://github.com/nqrwhal/Koe/releases/latest/download/Koe.zip"
 fi
@@ -80,8 +82,19 @@ row() {
 }
 
 tmp=$(mktemp -d)
-cleanup() { [ "$tty" = 1 ] && printf '%s[?25h' "$esc"; rm -rf "$tmp"; }
+stage=""
+cleanup() {
+    if [ "$tty" = 1 ]; then printf '%s[?25h' "$esc"; fi
+    rm -rf "$tmp"
+    if [ -n "$stage" ]; then
+        if [ -d "$stage/previous.app" ] && [ ! -e "$dir/Koe.app" ]; then
+            mv "$stage/previous.app" "$dir/Koe.app" || { say "Previous app saved in $stage/previous.app"; return; }
+        fi
+        rm -rf "$stage"
+    fi
+}
 trap cleanup EXIT
+trap 'exit 1' HUP TERM
 trap 'say ""; say "  ${quiet}Stopped. Run the installer again any time; Koe also finishes downloading on first launch.${reset}"; exit 130' INT
 
 banner
@@ -105,10 +118,47 @@ else
     dir="$HOME/Applications"
 fi
 mkdir -p "$dir"
+dir=$(cd "$dir" && pwd -P)
 previous=""
-if [ -f "$dir/Koe.app/Contents/Info.plist" ]; then
-    previous=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$dir/Koe.app/Contents/Info.plist" 2>/dev/null || true)
+if [ -e "$dir/Koe.app" ] || [ -L "$dir/Koe.app" ]; then
+    current="$dir/Koe.app/Contents/Info.plist"
+    previous=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$current" 2>/dev/null || true)
+    if [ -L "$dir/Koe.app" ] || [ -z "$previous" ] ||
+        [ "$(/usr/libexec/PlistBuddy -c "Print CFBundleIdentifier" "$current" 2>/dev/null)" != com.yufei.koe ]; then
+        fail "Can't identify $dir/Koe.app. Move it aside before installing."
+    fi
 fi
+
+# Use the same choices as Settings. A regular update must not silently
+# download Balanced Hybrid for someone using High Accuracy or ANE Solo.
+saved() { defaults read com.yufei.koe "koe.$1" 2>/dev/null || true; }
+mode=$(saved engineMode)
+[ "$mode" = ane-solo ] || mode=hybrid
+asr=$(saved qwenASRVariant)
+editor=$(saved fuserModel)
+case "${KOE_PRESET:-}" in
+    "") ;;
+    quality) mode=hybrid; asr=1.7b-8bit; editor=qwen3-4b ;;
+    balanced) mode=hybrid; asr=0.6b-4bit; editor=qwen3-1.7b ;;
+    ane-solo) mode=ane-solo ;;
+    *) fail "KOE_PRESET must be quality, balanced, or ane-solo." ;;
+esac
+if [ -n "${KOE_QWEN_ASR:-}${KOE_FUSER:-}" ] || [ "${KOE_ANE_ONLY:-}" = 0 ]; then mode=hybrid; fi
+case "${KOE_ANE_ONLY:-}" in
+    1) mode=ane-solo ;;
+    0|"") ;;
+    *) fail "KOE_ANE_ONLY must be 0 or 1." ;;
+esac
+asr=${KOE_QWEN_ASR:-${asr:-0.6b-4bit}}
+editor=${KOE_FUSER:-${editor:-qwen3-1.7b}}
+case "$asr" in
+    0.6b-4bit|0.6b-8bit|1.7b-8bit) ;;
+    *) [ -z "${KOE_QWEN_ASR:-}" ] || fail "Unknown KOE_QWEN_ASR value."; asr=0.6b-4bit ;;
+esac
+case "$editor" in
+    qwen3-0.6b|qwen3.5-0.8b|qwen3-1.7b|qwen3-4b|gemma4-e2b|gemma4-e4b) ;;
+    *) [ -z "${KOE_FUSER:-}" ] || fail "Unknown KOE_FUSER value."; editor=qwen3-1.7b ;;
+esac
 
 # ── Download the app ────────────────────────────────────────────────────────────────────
 total=$( { curl -fsSIL "$url" 2>/dev/null || true; } | awk 'tolower($1) == "content-length:" { n = $2 } END { gsub(/\r/, "", n); print n + 0 }')
@@ -128,21 +178,50 @@ if [ "$tty" = 1 ]; then
     printf '\r%s' "$clear"
 fi
 wait "$pid" || fail "Couldn't download Koe from $url. Check your connection and try again."
-ditto -x -k "$tmp/Koe.zip" "$tmp"
-version=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$tmp/Koe.app/Contents/Info.plist")
+# The original releases through 0.6 have no checksum file. Only skip the
+# integrity check for an explicitly pinned old version or a test archive.
+if [ -z "${KOE_ZIP_URL:-}" ]; then
+    case "$requested" in
+        0.[1-6]|0.[1-6].*) ;;
+        *)
+            curl -fsSL "${url%/*}/SHA256SUMS" -o "$tmp/SHA256SUMS" || fail "Couldn't download release checksums."
+            expected=$(awk '$2=="Koe.zip" {print $1}' "$tmp/SHA256SUMS")
+            actual=$(shasum -a 256 "$tmp/Koe.zip" | awk '{print $1}')
+            [ -n "$expected" ] && [ "$actual" = "$expected" ] || fail "The Koe.zip checksum did not match."
+            ;;
+    esac
+fi
+# Keep the previous copy in place until the new bundle passes validation.
+stage=$(mktemp -d "$dir/.koe-install.XXXXXXXX")
+ditto -x -k "$tmp/Koe.zip" "$stage/payload" || fail "Couldn't extract Koe.zip."
+incoming="$stage/payload/Koe.app"
+plist="$incoming/Contents/Info.plist"
+version=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$plist") || fail "Missing app version."
+[ "$(/usr/libexec/PlistBuddy -c "Print CFBundleIdentifier" "$plist")" = com.yufei.koe ] &&
+    [ -x "$incoming/Contents/MacOS/Koe" ] || fail "The download does not contain a usable Koe app."
+if [ -n "$requested" ] && [ "$version" != "$requested" ]; then
+    fail "Received Koe $version instead of $KOE_VERSION."
+fi
+case "$version" in
+    0.[1-6]|0.[1-6].*) ;;
+    *) [ -s "$incoming/Contents/Resources/ReadAloud.md" ] || fail "The reading script is missing." ;;
+esac
 ok "Downloaded Koe $version ($(size "$(stat -f%z "$tmp/Koe.zip")"))"
 
-if pgrep -x Koe >/dev/null 2>&1; then
-    pkill -x Koe 2>/dev/null || true
-    i=0
-    while pgrep -x Koe >/dev/null 2>&1 && [ "$i" -lt 20 ]; do
-        sleep 0.1
-        i=$((i + 1))
+if [ -n "$previous" ]; then
+    for running in $(pgrep -x Koe 2>/dev/null || true); do
+        [ "$(ps -p "$running" -o comm= 2>/dev/null)" = "$dir/Koe.app/Contents/MacOS/Koe" ] || continue
+        kill "$running" 2>/dev/null || continue
+        i=0
+        while kill -0 "$running" 2>/dev/null && [ "$i" -lt 30 ]; do
+            sleep 0.1
+            i=$((i + 1))
+        done
+        if kill -0 "$running" 2>/dev/null; then fail "Quit Koe and retry the update."; fi
     done
-    pkill -9 -x Koe 2>/dev/null || true
+    mv "$dir/Koe.app" "$stage/previous.app"
 fi
-rm -rf "$dir/Koe.app"
-mv "$tmp/Koe.app" "$dir/Koe.app"
+mv "$incoming" "$dir/Koe.app"
 xattr -dr com.apple.quarantine "$dir/Koe.app" 2>/dev/null || true
 if [ -n "$previous" ] && [ "$previous" != "$version" ]; then
     ok "Updated $dir/Koe.app from $previous to $version"
@@ -153,28 +232,37 @@ else
 fi
 
 # ── Download the models ─────────────────────────────────────────────────────────────────
+if [ -n "${KOE_PRESET:-}${KOE_ANE_ONLY:-}${KOE_FUSER:-}${KOE_QWEN_ASR:-}" ]; then
+    defaults write com.yufei.koe koe.engineMode -string "$mode"
+    if [ -n "${KOE_PRESET:-}" ]; then
+        defaults write com.yufei.koe koe.baseModel -string unified-stream
+        if [ "$mode" = ane-solo ]; then boost=true; else boost=false; fi
+        defaults write com.yufei.koe koe.ctcVocabBoosting -bool "$boost"
+    fi
+    if [ "$mode" != ane-solo ]; then
+        defaults write com.yufei.koe koe.qwenASRVariant -string "$asr"
+        defaults write com.yufei.koe koe.fuserModel -string "$editor"
+    fi
+fi
 # Releases before 0.3 can't do this; they download their models on first launch instead.
 case "$version" in 0.1 | 0.1.* | 0.2 | 0.2.*) KOE_SKIP_MODELS=1 ;; esac
 if [ "${KOE_SKIP_MODELS:-}" != 1 ]; then
     set -- --install-models
-    if [ "${KOE_ANE_ONLY:-}" = 1 ]; then
+    if [ "$mode" = ane-solo ]; then
         set -- "$@" --ane-only
         model_note="about 715 MB (ANE Solo), downloaded once and kept on this Mac"
-        defaults write com.yufei.koe koe.engineMode -string ane-solo
     else
-        model_note="about 2.4 GB, downloaded once and kept on this Mac"
-        if [ -n "${KOE_FUSER:-}" ]; then
-            set -- "$@" --fuser "$KOE_FUSER"
-        fi
-        if [ -n "${KOE_QWEN_ASR:-}" ]; then
-            set -- "$@" --qwen-asr "$KOE_QWEN_ASR"
-            defaults write com.yufei.koe koe.qwenASRVariant -string "$KOE_QWEN_ASR"
-        fi
+        set -- "$@" --qwen-asr "$asr" --fuser "$editor"
+        case "$asr/$editor" in
+            0.6b-4bit/qwen3-1.7b) model_note="Balanced Hybrid · about 2.4 GB" ;;
+            1.7b-8bit/qwen3-4b) model_note="High Accuracy · about 5.4 GB" ;;
+            *) model_note="$asr + $editor" ;;
+        esac
     fi
     say ""
     say "  ${text}Models${reset} ${quiet}· $model_note${reset}"
     : > "$tmp/failed"
-    "$dir/Koe.app/Contents/MacOS/Koe" "$@" 2>/dev/null </dev/null | {
+    { "$dir/Koe.app/Contents/MacOS/Koe" "$@" 2>/dev/null </dev/null || echo installer >> "$tmp/failed"; } | {
         set +e  # the checks below are expected to be false most of the time
         ids="" rows=0 tick=0
         draw() {
@@ -188,7 +276,7 @@ if [ "${KOE_SKIP_MODELS:-}" != 1 ]; then
                     fail) row "${seal}✗${reset}" "$name" "$frac" "$grey" "will finish on first launch" ;;
                     wait) row "${grey}·${reset}" "$name" 0 "$grey" "$(size "$bytes")" ;;
                     *) if awk -v f="$frac" 'BEGIN { exit !(f >= 0.999) }'; then note="preparing…"
-                       else note="$(size "$(awk -v f="$frac" -v b="$bytes" 'BEGIN { printf "%d", f * b }')") / $(size "$bytes")"; fi
+                       else note="$(size "$(awk -v f="$frac" -v b="$bytes" 'BEGIN { printf "%.0f", f * b }')") / $(size "$bytes")"; fi
                        row "${seal}$(spinner $tick)${reset}" "$name" "$frac" "$seal" "$note" ;;
                 esac
             done
@@ -202,7 +290,7 @@ if [ "${KOE_SKIP_MODELS:-}" != 1 ]; then
                     eval "[ \"\$state_$id\" = wait ] && state_$id=run; [ \"\$state_$id\" = run ] && frac_$id=$rest"
                     [ "$tty" = 0 ] && eval "[ -z \"\${told_$id:-}\" ]" && { eval "told_$id=1; say \"  Downloading \${name_$id}…\""; } ;;
                 done) eval "state_$id=done frac_$id=1"; [ "$tty" = 0 ] && eval "say \"  ✓ \$name_$id\"" ;;
-                fail) eval "state_$id=fail"; echo "$id" >> "$tmp/failed"; [ "$tty" = 0 ] && eval "say \"  ✗ \$name_$id: $rest\"" ;;
+                fail) eval "state_$id=fail name=\$name_$id"; echo "$id" >> "$tmp/failed"; [ "$tty" = 0 ] && say "  ✗ $name: $rest" ;;
                 *) continue ;;
             esac
             # Draw once every model is announced (they all come first), then redraw in place.

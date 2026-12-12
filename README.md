@@ -2,37 +2,91 @@
 
 # Koe 声
 
-Hold-to-talk (or tap-to-toggle / double-tap lock) dictation for macOS that runs 100% on your Mac. Hold **Right ⌘**, speak, let go — the text is pasted wherever your cursor is.
+Hold **Right ⌘**, speak, and release to paste into the focused app. Koe runs speech recognition and editing on Apple Silicon. Model downloads need an internet connection. Audio, cursor context, and transcripts stay on the Mac.
 
-Koe is built for technical dictation: it gets jargon (`OIDC`, `kubectl`, `gRPC`), numbers (`PR 2032`, `port 8080`), `.env` filenames, and your own vocabulary right with zero cloud audio.
+For the most accurate local setup, choose **Settings → Models & Memory → High Accuracy** and **Tuning & Cleanup → Auto**. The lighter **Balanced Hybrid** preset remains the default. [Install or update Koe](#install).
 
-## How it works
+## How dictation works
 
-### Two operating modes
+1. Koe captures the microphone immediately, including up to 300 ms of pre-roll when the mic is warm. A separate Accessibility request has 60 ms to collect cursor context. The [Parakeet Unified](https://github.com/FluidInference/FluidAudio) recognizer runs continuously on the Neural Engine across pauses.
+2. In Hybrid mode, [Qwen3-ASR](https://github.com/Blaizzy/mlx-audio-swift) takes a second reading on the GPU. Parakeet supplies candidate tokens that Qwen checks against the audio. Koe looks for quiet gaps after six seconds and starts reviewing previous phrases while you speak. A long, unbroken passage uses overlapping audio. When the second reading fails or the overlap is ambiguous, Koe can recover that region from Parakeet’s word timestamps.
+3. At release the mic stays open for 220 ms by default. If speech is still active, Koe can extend capture by up to 420 ms. An early second reading can run during quiet time and is discarded when speech resumes. The final pass always checks the continuous transcript against the complete recording.
+4. Koe aligns the readings, keeps words heard by only one recognizer, and asks a [local language model](https://github.com/ml-explore/mlx-swift-lm) to resolve disputed phrases. Early edits are reused only for identical inputs. Cleanup runs over the reconciled text before it is adapted to the cursor and pasted.
 
-- **Balanced Hybrid (default, ~2.1–2.4 GB peak footprint / ~1.8 GB MLX):** Runs [Parakeet Unified 0.6B](https://github.com/FluidInference/FluidAudio) (streaming `int8` RNNT on the Neural Engine) in parallel with [Qwen3-ASR 0.6B](https://github.com/Blaizzy/mlx-audio-swift) (selectable **4-bit** default or **8-bit** for higher noisy accuracy). Everyday agreements paste straight away without invoking the LLM; spelled-out acronyms (`"J W T"` → `JWT`), exact jargon casings (`"github"` → `GitHub`, `"next js"` → `Next.js`), hyphenated compounds, and numbers spoken vs written as digits (`"twenty thirty-two"` / `2032`) reconcile deterministically first. Disagreements on technical terms, phonetic homophones (`"image"` ↔ `Immich`), grammar minimal pairs, or punctuation are settled sentence-by-sentence by [Qwen3 1.7B](https://github.com/ml-explore/mlx-swift-lm) (4-bit, non-thinking KV-prefilled prompting with lookup decoding), restricted strictly to the spans where the recognizers differ so agreed words are never dropped or rewritten. After configurable inactivity (default 10 min), GPU models unload automatically back down to ~60 MB and reload on the next key press.
-  - Other selectable fusers in Settings: **Ultra-Light Hybrid** (**Qwen3 0.6B** / **Qwen3.5 0.8B**, ~1.5–1.6 GB peak footprint) and **Gemma 4 E2B** / **Gemma 4 E4B**.
-- **ANE Solo (~60 MB RAM, ~30–150 ms latency):** Continuous Neural Engine streaming on **Parakeet Unified 0.6B** with zero GPU memory. Optional **Parakeet CTC 110M** personal-vocabulary & active-screen boosting (+106 MB on disk) biases recognition toward custom and on-screen domain terms. (Also supports **Parakeet Unified 0.6B 15s Batch** and legacy **Bark 3.0 Clean**.)
+### Models and cleanup
 
-### Context awareness, cleanup & guardrails (v0.6.0)
+| Preset | Speech recognition | Editor | Approximate peak memory |
+|---|---|---|---|
+| High Accuracy | Parakeet + Qwen3-ASR 1.7B, 8-bit | Qwen3 4B Instruct, 4-bit | 5 GB |
+| Balanced Hybrid | Parakeet + Qwen3-ASR 0.6B, 4-bit | Qwen3 1.7B, 4-bit | 2.1 GB |
+| ANE Solo | Parakeet with optional vocabulary boosting | Rule-based cleanup | No GPU weights |
 
-- **Fast fail-open cursor & screen context:** At key press (off the main thread, 60 ms cap so audio capture never stalls), reads bounded text before/after the cursor and any active selection via macOS Accessibility (with `AXManualAccessibility` + `AXEnhancedUserInterface` and focused-ancestor traversal for Chrome, Antigravity, VS Code, Cursor, and Electron apps), extracting domain identifiers, filenames, and acronyms (`fetchUserProfile`, `ContextCapture.swift`, `ROCm`). Automatically skips password managers (`1Password`, `Passwords`, etc.), `AXSecureTextField` / credential fields, and secret patterns (`sk-`, `ghp_`, `AKIA`).
-- **Context-biased STT + semantic homophones:** Feeds ranked technical terms (`Terms Only` default, or `Full` surrounding prose + terms) into `Qwen3-ASR` (and dynamic CTC boosting in ANE Solo), resolves spoken multi-word identifiers and phonetic near-misses (`"imich"` → `Immich`), and arbitrates literal English words vs on-screen tools (`"backup system using Immich"` vs `"screenshot image"`) with anti-hallucination leak guards.
-- **Natural punctuation, self-corrections & selection rewrites:** Heals pause-induced mid-sentence periods (`"flow. and"` → `"flow and"`, `"I want to. Be"` → `"I want to be"`), strips orphaned filler commas (`"now, um, seeing"` → `"now seeing"`) without collapsing sentence breaks, drops abandoned phrases on self-corrections (`"Wednesday, scratch that, Friday"` → `"Friday"`), matches surrounding cursor casing/SQL continuations, and treats spoken instructions over selected text (`"Make this more concise"`, `"Rename user ID to account ID"`) as targeted rewrites.
-- **Verbatim raw revert:** Every dictation stores its unedited raw transcript alongside the processed output; switch between **Processed** / **Raw (Verbatim)** or trigger **Paste Last Verbatim (Raw)** in the menu bar and History Inspector.
+High Accuracy uses about 4.7 GB of GPU model weights on disk. Other model combinations, the GPU idle timer, the microphone, and the key-release interval are configurable in Settings.
 
-### Natural punctuation & cleanup (core rules)
+- **Auto** repairs punctuation glitches, hesitations, repeated fragments, and explicit corrections. It can rejoin a question split by a pause and distinguish “Can we start?” from “Let me know when we can start.” Hybrid scores punctuation at word boundaries in a single model pass, skipping short, finished replies. The editor can change punctuation and capitalization and remove supported hesitations, while the original words supply names, numbers, and technical identifiers.
+- **Always Polish** asks the local model for a complete edit and checks its proposal against the transcript. It can take longer, especially on long passages.
+- **Off** bypasses cleanup, replacements, and spoken selection commands. **Paste Last Verbatim** and **History & Inspector** let you retrieve the earlier transcript after a normal dictation.
 
-- **No mid-thought truncation:** ANE Solo streams continuously into Parakeet Unified's stateful encoder with zero pause cuts. Hybrid mode uses conservative Silero VAD segmentation (`>= 1.5 s` silence after `>= 10 s` of speech by default, or **Whole Dictation** to disable pause cuts under 30 s) and heals pause seams using syntactic rules plus boundary continuation checks.
-- **Deterministic cleanup:** Repairs intra-word ASR glitches (`"tuning,s"` → `"tunings"`), drops rogue mid-sentence periods and hesitation commas (`"to. Be"`, `"on device, dictation"`), fixes lowercase after sentence breaks (`". if"` → `". If"`) without mangling dotfiles (`.env`), paths, or dotted tech names (`Next.js`), strips fillers (`um`, `uh`, `ah`, `erm`) and immediate stutters (`"the the"`), and applies customizable spoken → written **Word Replacements** (`~/Library/Application Support/Koe/replacements.json`, e.g. `"dot env"` → `".env"`).
-- **Built-in & personal vocabulary:** Developer and AI terms are built in and used only where recognizers disagree, so ordinary words aren't rewritten into product names. Add your own terms in `~/Library/Application Support/Koe/vocabulary.txt` (`"whisper flow"` → `"Wispr Flow"`), applied even when both recognizers agree.
+### Cursor and app context
 
-## Settings, shortcuts & inspector (`⌘,`)
+**Terms Only** uses nearby spelling hints that match the speech or look like distinctive technical names. Sources include the caret, selection, window title, and up to three recent dictations in the same app. Optional screen context reads nearby labels through Accessibility, skipping the values of other text fields. **Full** also provides nearby prose to the speech model. With context awareness disabled, Koe only requests target and secure-field metadata.
 
-- **Shortcuts & capture:** Custom shortcut recorder supporting Hold to Talk, Tap to Toggle, or Double-Tap Lock for hands-free dictation, `Esc` to cancel, and **Paste Last Dictation** (`⌥⇧V` by default). Includes a microphone selector and warm-mic pre-roll timer (`Off`, `1`, `3`, or `5` min; 3 min default with 0.3 s rolling pre-roll).
-- **Models & memory:** Live process footprint and MLX GPU memory monitor, manual **Unload GPU** button, 1-click presets, **Qwen3-ASR 4-bit / 8-bit** selector, and background model switching with download progress.
-- **Tuning & vocabulary:** Sliders for **Key-Release Tail** (`220 ms` default with adaptive trailing-speech extension so final syllables aren't clipped) and segment/pause thresholds, Context & Post-Processing controls (`Off` / `Auto` / `Always Polish`, `Terms Only` / `Full` prompt, live context summary & extracted term chips), cleanup toggles, **Smart Context Spacing** (`beforeCursor`/`afterCursor`), a live cleanup preview sandbox, and live-reloading **Personal Vocabulary** and **Word Replacements** editors.
-- **History & Pipeline Diff Inspector:** Searchable local history (`~/Library/Application Support/Koe/history.json`) with route badges (`ane-solo`, `agree`, `fuse`, `rewrite`), per-stage latencies, **Processed / Raw (Verbatim)** toggle + **Paste Raw**, `Selected → Rewritten`, `Raw → Final`, `Base ANE → Final`, and `Qwen3-ASR → Final` diffs, WAV playback (when recording saving is enabled), and 1-click add to vocabulary.
+Koe checks the destination again before pasting. It adapts spacing, capitalization, and final punctuation to the current caret. An identifier after `object.` in a code editor stays inline, while a sentence in a comment uses normal punctuation. A selection can be replaced by ordinary dictation or an explicit edit such as “make this uppercase” or “rename this to user ID.”
+
+If the app, focused field, or selection has changed, or a selection can't be read in full, Koe can hold the result in History. Move the cursor to the intended destination and press **⌥⇧V**. Detected secure fields and known password managers are excluded from context, History, and saved recordings. In other apps, History keeps matching terms and the original selection for a completed rewrite. Accessibility support varies by app.
+
+## Using Koe
+
+- Hold the shortcut to speak, double-tap to lock, or select tap-to-toggle. Press **Esc** to cancel. **⌥⇧V** pastes the last dictation.
+- **Vocabulary** accepts personal terms and spoken replacements such as “dot env” → `.env`. The files live in `~/Library/Application Support/Koe/` under `vocabulary.txt` and `replacements.json`.
+- **History & Inspector** shows the underlying readings, the processed text, and time from key release to the paste request. Stage times can overlap. History keeps up to 250 entries for seven days. **Save Audio & Transcripts Locally for Tuning** separately saves WAV and text files in `Recordings/` until you remove them.
+
+## Voice Samples
+
+Open **Voice Samples…** from the menu bar. Choose a speaking style and environment, then press **⌘R** to record and **⌘R** again to stop and save. Speak freely or choose **Read aloud** for the [28-line script](Resources/ReadAloud.md). **Import WAV…** copies one or more existing clips, including recordings saved by Koe. Imported originals stay in place.
+
+Play a sample and enter what you want pasted, including punctuation and the intended result of any correction. **Draft with Koe** can supply a starting point. Review the wording and press **⌘Return** to confirm. This also advances the reading script. Unconfirmed drafts and suggested prompts are excluded from scoring.
+
+Each sample is a mono 16 kHz WAV and a matching JSON file under `~/Library/Application Support/Koe/VoiceSamples/`. These are separate from history and stay until you remove them. The sample menu can change labels, mark text for review, show files in Finder, or move the copy to Trash. Confirmation creates a reference for evaluation. It does not automatically train a model or change future dictations.
+
+## Testing on this Mac
+
+After building Koe, run the following from the checkout.
+
+```sh
+~/Applications/Koe.app/Contents/MacOS/Koe --self-test
+python3 bench/dictation_bench.py --realtime
+python3 bench/context_bench.py --native
+python3 bench/voice_samples.py --preset quality --compare balanced --realtime
+python3 bench/voice_samples.py --stress
+python3 bench/voice_samples.py --background /path/to/room.wav --snr 10
+```
+
+- `--self-test` checks stream boundaries, token verification, cleanup, placement, and sample storage.
+- `dictation_bench.py` uses macOS voices and ffmpeg to test pauses, early release, quiet endings, silence, and punctuation.
+- `context_bench.py --native` briefly focuses a temporary test window. It checks the installed app’s Accessibility access, cursor position after an emoji, selected text, an oversized selection, and a secure field. Keep that window focused until it closes. The test uses counts and flags only.
+- `voice_samples.py` uses only confirmed text and prints word errors, punctuation F1, final-word matches, and latency by environment and speaking style. Use the same references when comparing models.
+
+`--realtime` delivers 10 ms buffers at speaking speed, with key release simulated near the end. The tables time the work after the last audio buffer. A separate key-release measurement includes the remaining recording time. Accelerated replay drains background work before measuring the final pass. Neither includes the time an external app takes to display the paste.
+
+`--stress` moves key release to 620 ms before the end of each recording, 400 ms earlier than the default replay. Koe decides how much audio to keep. Separate runs add synthetic typing and café noise to temporary copies. These measure noise relative to active speech samples and add echo in the café test.
+
+Repeat `--background` to mix in different local recordings of actual room sound. This option uses ffmpeg and measures the signal-to-noise ratio over the entire clip, including pauses. Compare scores within each test because the two noise scales differ. The originals stay untouched. No reference text or reading prompt goes to the recognizer.
+
+### How much does context help?
+
+These are mean word error rates per clip on 30 public recordings of software dictation with Auto cleanup. The Terms Only cases put technical words from the reference and unrelated terms in a simulated editor window. This measures how well Koe uses useful spellings when they're present.
+
+| Preset | Recognition context | Original audio | Simulated office noise at 15 dB |
+|---|---|---:|---:|
+| Balanced Hybrid | Terms Only | 3.49% | 4.08% |
+| High Accuracy | Off | 2.75% | 3.47% |
+| High Accuracy | Terms Only | 2.08% | 2.51% |
+
+Run `python3 bench/context_bench.py --presets-only` for both conditions and the Balanced Hybrid comparison. The first run downloads the public audio from `danielrosehill/Tech-Sentences-For-ASR-Training`. The benchmark also checks similar-sounding names, punctuation, corrections, and cursor placement. Results are saved locally in `bench/results/presets_eval.json`.
+
+<details>
+<summary>Historical benchmarks for earlier releases</summary>
 
 ## Benchmarks (v0.6.0)
 
@@ -133,22 +187,33 @@ Before 2026 the leaderboard used the original transcripts of AMI, Earnings-22, G
 
 </details>
 
+</details>
+
 ## Install
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/nqrwhal/Koe/main/install.sh | sh
 ```
 
-This installs the latest release into `/Applications` (or `~/Applications`), downloads about **2.4 GB** of default models (from Hugging Face and FluidAudio), removes quarantine, and opens Koe. Run the same command again to update Koe in place (keeping `/Applications` or `~/Applications` and preserving your settings, vocabulary, and history). Then grant **Accessibility** (to watch the hotkey and paste) and **Microphone** access when asked. (If a shortcut stops responding after updating, toggle Koe off and on in **System Settings → Privacy & Security → Accessibility**.)
+Run the same command to install or update. Koe checks the ZIP against the release’s SHA-256 checksum and validates the new app before replacing the existing copy in `/Applications` or `~/Applications`. The installer removes quarantine and opens Koe. Updates keep your selected models, shortcuts, vocabulary, history, and voice samples.
+
+A fresh install downloads about **2.4 GB** of Balanced Hybrid models from Hugging Face and FluidAudio. To install or switch to **High Accuracy** (about **5.4 GB** including shared models), use this command.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/nqrwhal/Koe/main/install.sh | KOE_PRESET=quality sh
+```
+
+Allow **Accessibility** for the shortcut and paste, and **Microphone** for recording. If a shortcut stops responding after updating, toggle Koe off and on in **System Settings → Privacy & Security → Accessibility**.
 
 Installer environment variables:
 
-- `KOE_VERSION` — install a specific release tag (e.g. `0.6.0` or `v0.6.0`); defaults to latest
+- `KOE_VERSION` — pin a release such as `0.7.0` or `v0.7.0`. Versions through 0.6 lack checksum files.
 - `KOE_INSTALL_DIR` — install somewhere other than `/Applications` or `~/Applications` (does not launch)
+- `KOE_PRESET` — choose `quality`, `balanced`, or `ane-solo`. Explicit model options override the preset.
 - `KOE_ANE_ONLY=1` — download only Neural Engine models (~715 MB) and start in **ANE Solo** mode
-- `KOE_QWEN_ASR` — choose the Hybrid second-pass recognizer precision (`0.6b-4bit` default, or `0.6b-8bit` for higher noisy SWE accuracy)
+- `KOE_QWEN_ASR` — choose the second recognizer (`0.6b-4bit` by default, `0.6b-8bit` or `1.7b-8bit`)
 - `KOE_SKIP_MODELS=1` — skip model downloads during install (Koe downloads active models on first launch)
-- `KOE_FUSER` — pre-download a different fuser model (`qwen3-0.6b`, `qwen3.5-0.8b`, `qwen3-1.7b`, `gemma4-e2b`, `gemma4-e4b`)
+- `KOE_FUSER` — choose the local editor (`qwen3-0.6b`, `qwen3.5-0.8b`, `qwen3-1.7b`, `qwen3-4b`, `gemma4-e2b`, `gemma4-e4b`)
 
 Requires an Apple Silicon Mac with macOS 15 or later: **8 GB+ RAM** for ANE Solo or Ultra-Light Hybrid, **16 GB+ RAM** recommended for Balanced Hybrid.
 
@@ -164,19 +229,24 @@ Requires Xcode with the Metal Toolchain (`xcodebuild -downloadComponent MetalToo
 
 ```sh
 ./build.sh        # builds, installs to ~/Applications/Koe.app and launches it (--no-launch to skip open)
-./package.sh      # packages dist/Koe.zip (for install.sh) and dist/Koe-<version>.dmg
+./package.sh      # creates Koe.zip, Koe-<version>.dmg and SHA256SUMS under dist/
+sh bench/test_install.sh  # checks the installer in an isolated folder using the packaged ZIP
 ```
 
 CLI tools on the built binary (`~/Applications/Koe.app/Contents/MacOS/Koe`):
 
 ```sh
-Koe --self-test      # 21 deterministic suites for TextCleaner, Disagreements, Vocabulary, ContextCapture, HistoryStore
-Koe --bench-ax       # measure live Accessibility capture latency & extracted context in the frontmost app
+Koe --self-test      # deterministic regression and storage checks
+Koe --bench-ax       # inspect frontmost app, Accessibility timing and counts (add --include-text for content)
 Koe --eval [--mode ane-solo|hybrid] [--base unified-stream|unified-batch|bark] \
-    [--fuser qwen3-0.6b|qwen3.5-0.8b|qwen3-1.7b|gemma4-e2b|gemma4-e4b] \
-    [--qwen-asr 0.6b-4bit|0.6b-8bit] [--context-mode off|terms|full] \
-    [--no-ctc] [--whole] [--no-clean] file.wav …
+    [--fuser qwen3-0.6b|qwen3.5-0.8b|qwen3-1.7b|qwen3-4b|gemma4-e2b|gemma4-e4b] \
+    [--qwen-asr 0.6b-4bit|0.6b-8bit|1.7b-8bit] [--context-mode off|terms|full] \
+    [--realtime] [--no-ctc] [--whole] [--no-context] [--no-clean] [--post off|auto|always-llm] file.wav …
 Koe --eval-manifest manifest.jsonl [same flags]   # batch evaluation with cursor/screen context & text-only cleanup
 ```
 
-`Koe --eval` runs the pipeline on 16 kHz recordings and prints JSON lines with transcripts, routes, timings, and memory footprint (`bench/context_bench.py --ablation` reproduces the v0.6.0 context & noisy SWE suite; `bench/eval_recordings.py` reproduces v0.5; `bench/run.sh` reproduces v0.4 Open ASR Leaderboard rows).
+`Koe --eval` prints one JSON line per file. `ms` measures time after capture. The manifest form reports this as `tail_ms` and also measures the entire file replay in `ms`. Both include transcripts and stage timings. Keep results from private recordings out of version control.
+
+Each manifest line is a JSON object with a string `id`. Provide `wav` for audio, `base_text` and `qwen_text` to replay two recognizer outputs, or `raw_input` to isolate cleanup. Optional context fields include `bundle_id`, `window_title`, `before_cursor`, `after_cursor`, `selected_text`, and `screen_snippet`.
+
+For audio cases, `key_up_ms` sets the release time in milliseconds from the start of the WAV. Koe applies the same tail detector as live dictation and reports `capture_after_release_ms`. Without that field, the entire file is used. With `--realtime`, `release_to_text_ms` measures from the simulated shortcut release through cleanup, before paste.

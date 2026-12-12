@@ -40,10 +40,8 @@ enum ModelInstaller {
         ]
 
         if includeGPU {
-            let qwenBytes = qwenASR == .qwen06B8Bit ? 969_000_000 : 684_000_000
-            let qwenName = qwenASR == .qwen06B8Bit ? "Qwen3-ASR 0.6B (8-bit)" : "Qwen3-ASR speech model"
             models.append(
-                Model(id: "qwen", bytes: qwenBytes, name: qwenName,
+                Model(id: "qwen", bytes: qwenASR.downloadBytes, name: qwenASR.displayName,
                       folders: huggingFace(qwenASR.repoID)) { ticker in
                     try await QwenTranscriber.download(variant: qwenASR) { ticker.update($0) }
                 }

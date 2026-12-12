@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 final class HUDModel: ObservableObject {
-    enum Mode { case listening, lockedListening, transcribing }
+    enum Mode { case listening, lockedListening, transcribing, saved }
     @Published var mode: Mode = .listening
     @Published var level: Float = 0
 }
@@ -14,7 +14,9 @@ private struct HUDView: View {
 
     var body: some View {
         HStack(spacing: 4) {
-            if model.mode == .transcribing {
+            if model.mode == .saved {
+                Text("Saved in History").font(.caption).foregroundStyle(.white)
+            } else if model.mode == .transcribing {
                 ProgressView().controlSize(.small).environment(\.colorScheme, .dark)
             } else {
                 if model.mode == .lockedListening {
@@ -31,7 +33,7 @@ private struct HUDView: View {
             }
         }
         .animation(.easeOut(duration: 0.08), value: model.level)
-        .frame(width: model.mode == .lockedListening ? 92 : 76, height: 28)
+        .frame(width: model.mode == .saved ? 108 : (model.mode == .lockedListening ? 92 : 76), height: 28)
         .background(
             Capsule()
                 .fill(.black.opacity(0.86))
@@ -73,6 +75,13 @@ final class HUD {
             panel.setFrameOrigin(NSPoint(x: frame.midX - panel.frame.width / 2, y: frame.minY + 20))
         }
         panel.orderFrontRegardless()
+    }
+
+    func showSavedNotice() {
+        show(.saved)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
+            if self?.model.mode == .saved { self?.hide() }
+        }
     }
 
     func hide() {

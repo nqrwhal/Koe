@@ -11,6 +11,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     case tuning
     case vocabulary
     case history
+    case voiceSamples
 
     var id: String { rawValue }
 
@@ -21,6 +22,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .tuning: return "Tuning & Cleanup"
         case .vocabulary: return "Vocabulary"
         case .history: return "History & Inspector"
+        case .voiceSamples: return "Voice Samples"
         }
     }
 
@@ -31,6 +33,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .tuning: return "waveform.path.ecg"
         case .vocabulary: return "text.book.closed"
         case .history: return "clock.arrow.circlepath"
+        case .voiceSamples: return "mic.badge.plus"
         }
     }
 }
@@ -58,6 +61,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let history: HistoryStore
     private let pipeline: Pipeline
     private let hotkey: Hotkey
+    private let voiceSamples: VoiceSamplesSession
     private let onPasteHistory: (String) -> Void
     private let onModelReloadRequested: () -> Void
     private let onVocabularyChanged: () -> Void
@@ -67,6 +71,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         history: HistoryStore,
         pipeline: Pipeline,
         hotkey: Hotkey,
+        voiceSamples: VoiceSamplesSession,
         onPasteHistory: @escaping (String) -> Void,
         onModelReloadRequested: @escaping () -> Void,
         onVocabularyChanged: @escaping () -> Void
@@ -75,6 +80,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         self.history = history
         self.pipeline = pipeline
         self.hotkey = hotkey
+        self.voiceSamples = voiceSamples
         self.onPasteHistory = onPasteHistory
         self.onModelReloadRequested = onModelReloadRequested
         self.onVocabularyChanged = onVocabularyChanged
@@ -114,6 +120,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
                 history: history,
                 pipeline: pipeline,
                 hotkey: hotkey,
+                voiceSamples: voiceSamples,
                 onPasteHistory: { [weak self] text in
                     self?.window?.orderOut(nil)
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
@@ -145,7 +152,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         stopMemoryPolling()
-        hotkey.isSuspended = false
+        voiceSamples.close()
+        if !voiceSamples.isTranscribing { hotkey.isSuspended = false }
         NSApp.setActivationPolicy(.accessory)
     }
 
@@ -172,6 +180,7 @@ private struct SettingsRootView: View {
     @ObservedObject var history: HistoryStore
     let pipeline: Pipeline
     let hotkey: Hotkey
+    let voiceSamples: VoiceSamplesSession
     let onPasteHistory: (String) -> Void
     let onModelReloadRequested: () -> Void
     let onVocabularyChanged: () -> Void
@@ -233,7 +242,9 @@ private struct SettingsRootView: View {
                 case .models:
                     ModelsSettingsView(state: state, settings: settings, pipeline: pipeline, onApply: onModelReloadRequested)
                 case .tuning:
-                    TuningSettingsView(state: state, settings: settings)
+                    TuningSettingsView(state: state, settings: settings, pipeline: pipeline)
+                case .voiceSamples:
+                    VoiceSamplesView(settings: settings, session: voiceSamples)
                 case .vocabulary:
                     VocabularySettingsView(onVocabularyChanged: onVocabularyChanged)
                 case .history:
@@ -578,8 +589,8 @@ private struct ModelsSettingsView: View {
                 ForEach(PipelinePreset.presets) { preset in
                     let isSelected = settings.engineMode == preset.engineMode
                         && settings.baseModel == preset.baseModel
-                        && (preset.engineMode == .aneSolo || settings.fuserModel == preset.fuserModel)
-                        && settings.ctcVocabBoosting == preset.ctcBoosting
+                        && (preset.engineMode == .aneSolo ? settings.ctcVocabBoosting == preset.ctcBoosting :
+                            settings.fuserModel == preset.fuserModel && settings.qwenASRVariant == preset.qwenASRVariant)
                     Button {
                         settings.applyPreset(preset)
                     } label: {
@@ -634,7 +645,7 @@ private struct ModelsSettingsView: View {
                         }
                     }
 
-                    Picker("Fuser LLM (GPU)", selection: $settings.fuserModel) {
+                    Picker("Local Editor (GPU)", selection: $settings.fuserModel) {
                         ForEach(FuserModel.allCases) { model in
                             Text("\(model.displayName) · \(model.sizeSummary)").tag(model)
                         }
@@ -686,19 +697,13 @@ private struct MetricBadge: View {
 private struct TuningSettingsView: View {
     @ObservedObject var state: SettingsWindowState
     @ObservedObject var settings: AppSettings
-    @State private var sampleInput = "Um, I want to use the the tuning,s for whisper flow. and dot env"
-
-    private var previewOutput: String {
-        let personal = Vocabulary.loadPersonal()
-        let terms = personal + Vocabulary.builtIn
-        let speller = Speller(terms: terms, personal: personal)
-        let normalized = speller.normalize(sampleInput)
-        return TextCleaner.clean(
-            normalized,
-            options: settings.snapshot(),
-            lowercasePreservingTerms: terms,
-            replacements: ReplacementStore.load()
-        )
+    let pipeline: Pipeline
+    @State private var sampleInput = "Um, I, I think we should check the server. Is it still. Running."
+    @State private var previewOutput = ""
+    private struct Preview: Equatable {
+        var text: String
+        var options: TuningOptions
+        var loading: Bool
     }
 
     var body: some View {
@@ -725,27 +730,29 @@ private struct TuningSettingsView: View {
 
                 Toggle("Auto-extend briefly if your voice is still trailing on release", isOn: $settings.adaptiveReleaseTail)
 
-                if settings.engineMode == .aneSolo && settings.baseModel.supportsNativeStreaming {
+                if settings.baseModel.supportsNativeStreaming {
                     Label(
-                        "Continuous Neural Engine streaming is active — speech is never split at pauses, so sentences are never truncated.",
+                        "Parakeet listens continuously across pauses. Only the second recognizer splits long recordings.",
                         systemImage: "checkmark.seal.fill"
                     )
                     .font(.callout)
                     .foregroundStyle(.secondary)
                 }
 
-                Toggle("Whole Dictation (disable pause cuts under 30s)", isOn: $settings.wholeDictationOnly)
+                if settings.engineMode == .hybrid && settings.baseModel.supportsNativeStreaming {
+                    Toggle("Keep the first 30 seconds together", isOn: $settings.wholeDictationOnly)
+                }
 
-                if !settings.wholeDictationOnly {
+                if !settings.wholeDictationOnly && settings.engineMode == .hybrid && settings.baseModel.supportsNativeStreaming {
                     HStack {
-                        Text("Minimum Segment Before Pause Cut")
+                        Text("Minimum Time Before Background Review")
                         Spacer()
                         Text("\(Int(settings.minSegmentSeconds)) s").monospacedDigit().foregroundStyle(.secondary)
                     }
                     Slider(value: $settings.minSegmentSeconds, in: 6...30, step: 1)
 
                     HStack {
-                        Text("Pause Length Required to Cut")
+                        Text("Long Pause Threshold")
                         Spacer()
                         Text(String(format: "%.1f s", settings.pauseThresholdSeconds)).monospacedDigit().foregroundStyle(.secondary)
                     }
@@ -756,9 +763,9 @@ private struct TuningSettingsView: View {
             Section("Context & Smart Cleanup") {
                 Toggle("Cursor & app context awareness (reads around cursor via Accessibility)", isOn: $settings.contextAwarenessEnabled)
                 if settings.contextAwarenessEnabled {
-                    Toggle("Also read visible window / chat snippet when cursor text is sparse", isOn: $settings.screenContextEnabled)
+                    Toggle("Use nearby visible labels when there’s little text at the cursor", isOn: $settings.screenContextEnabled)
                     Toggle("Treat spoken instructions on selected text as targeted rewrites", isOn: $settings.selectionCommandsEnabled)
-                    Picker("STT Context Prompt", selection: $settings.contextPromptMode) {
+                    Picker("Speech Recognition Context", selection: $settings.contextPromptMode) {
                         ForEach(ContextPromptMode.allCases) { mode in
                             Text(mode.title).tag(mode)
                         }
@@ -787,9 +794,9 @@ private struct TuningSettingsView: View {
             }
 
             Section("Punctuation & Cleanup") {
-                Toggle("Smart punctuation & pause-break repair (e.g. \"tuning,s\" → \"tunings\", \"flow. and\" → \"flow and\")", isOn: $settings.smartPunctuationCleanup)
+                Toggle("Repair punctuation and sentence breaks", isOn: $settings.smartPunctuationCleanup)
                 Toggle("Strip hesitation fillers (um, uh, erm, hmm)", isOn: $settings.removeFillers)
-                Toggle("Collapse immediate stutters (\"the the\" → \"the\")", isOn: $settings.collapseStutters)
+                Toggle("Collapse repeated words and false starts", isOn: $settings.collapseStutters)
 
                 Picker("Paste Spacing", selection: $settings.spacingMode) {
                     ForEach(SpacingMode.allCases) { mode in
@@ -802,13 +809,21 @@ private struct TuningSettingsView: View {
             }
 
             Section("Try Cleanup Live") {
+                let request = Preview(text: sampleInput, options: settings.snapshot(), loading: state.isSwitchingModels)
                 TextField("Type or paste messy ASR text…", text: $sampleInput, axis: .vertical)
                     .textFieldStyle(.roundedBorder)
                 LabeledContent("Output") {
-                    Text(previewOutput)
+                    Text(request.loading ? "Loading models…" : previewOutput)
                         .font(.body.weight(.medium))
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .task(id: request) {
+                    guard !request.loading else { return }
+                    if request.text.isEmpty { previewOutput = ""; return }
+                    do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                    let result = await pipeline.processTextOnly(request.text, options: request.options)
+                    if !Task.isCancelled { previewOutput = result.text }
                 }
             }
         }
@@ -1075,25 +1090,33 @@ private struct HistoryInspectorView: View {
 
                             HStack(spacing: 12) {
                                 RouteBadge(route: entry.route)
-                                Text("Release wait: \(entry.tailMs) ms")
+                                Text(entry.cleanupMs == nil ? "After capture \(entry.tailMs) ms" : "To paste \(entry.tailMs) ms")
                                     .font(.caption.monospacedDigit())
                                 if let app = entry.appName, !app.isEmpty {
                                     Text(app)
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
+                            }
+
+                            HStack(spacing: 10) {
                                 if entry.baseMs > 0 {
-                                    Text("Base: \(entry.baseMs) ms")
+                                    Text("Base \(entry.baseMs) ms")
                                         .font(.caption.monospacedDigit())
                                         .foregroundStyle(.secondary)
                                 }
                                 if entry.qwenMs > 0 {
-                                    Text("Qwen: \(entry.qwenMs) ms")
+                                    Text("Qwen \(entry.qwenMs) ms")
                                         .font(.caption.monospacedDigit())
                                         .foregroundStyle(.secondary)
                                 }
                                 if entry.fuseMs > 0 {
-                                    Text("Fuser: \(entry.fuseMs) ms")
+                                    Text("Fusion \(entry.fuseMs) ms")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                if let cleanupMs = entry.cleanupMs, cleanupMs > 0 {
+                                    Text("Cleanup \(cleanupMs) ms")
                                         .font(.caption.monospacedDigit())
                                         .foregroundStyle(.secondary)
                                 }

@@ -112,7 +112,6 @@ final class Recorder {
     private var capturing = false
     private var samples: [Float] = []
     private var ring: [Float] = []
-    private var peakRMS: Float = 0
     private var startedAt = Date()
     private var firstBufferLogged = false
 
@@ -141,7 +140,6 @@ final class Recorder {
         let warm = queue != nil
         lock.withLock {
             samples = warm ? Array(ring.suffix(Int(preRollSeconds * sampleRate))) : []
-            peakRMS = Self.computeRMS(samples)
             onCapture(samples)
             startedAt = Date()
             firstBufferLogged = warm
@@ -150,7 +148,12 @@ final class Recorder {
         if warm {
             log.info("warm start, \(Int(self.preRollSeconds * 1000), privacy: .public)ms pre-roll")
         } else {
-            try startQueue()
+            do {
+                try startQueue()
+            } catch {
+                lock.withLock { capturing = false }
+                throw error
+            }
         }
     }
 
@@ -158,6 +161,7 @@ final class Recorder {
         let captured = lock.withLock {
             capturing = false
             ring.removeAll(keepingCapacity: true)
+            defer { samples = [] }
             return samples
         }
         if warmFor <= 0 {
@@ -191,12 +195,9 @@ final class Recorder {
         #if os(macOS)
         if let uid = selectedDeviceUID, Self.availableInputDevices().contains(where: { $0.uid == uid }) {
             var cfUID = uid as CFString
-            let err = AudioQueueSetProperty(
-                newQueue,
-                kAudioQueueProperty_CurrentDevice,
-                &cfUID,
-                UInt32(MemoryLayout<CFString>.size)
-            )
+            let err = withUnsafePointer(to: &cfUID) {
+                AudioQueueSetProperty(newQueue, kAudioQueueProperty_CurrentDevice, $0, UInt32(MemoryLayout<CFString>.size))
+            }
             if err != noErr {
                 log.error("Failed to bind microphone UID \(uid, privacy: .public): OSStatus \(err, privacy: .public)")
             }
@@ -225,15 +226,59 @@ final class Recorder {
         #endif
     }
 
-    func hasActiveTailSpeech(windowSeconds: Double = 0.06) -> Bool {
-        let (tail, peak): ([Float], Float) = lock.withLock {
-            guard capturing, !samples.isEmpty else { return ([], 0) }
-            let count = min(samples.count, max(160, Int(windowSeconds * sampleRate)))
-            return (Array(samples.suffix(count)), peakRMS)
+    private static let extensionStepMs = 30
+    private static let maximumExtensionMs = 420
+
+    /// Dictation and recorded evaluation samples use identical release
+    /// behavior, including the last syllable spoken while releasing a key.
+    func waitForTail(milliseconds: Int, adaptive: Bool) async {
+        try? await Task.sleep(for: .milliseconds(max(80, milliseconds)))
+        guard adaptive else { return }
+        var extraMs = 0
+        while extraMs < Self.maximumExtensionMs {
+            guard !Task.isCancelled, hasActiveTailSpeech() else { break }
+            try? await Task.sleep(for: .milliseconds(Self.extensionStepMs))
+            extraMs += Self.extensionStepMs
         }
-        guard peak >= 0.008, !tail.isEmpty else { return false }
-        let tailRMS = Self.computeRMS(tail)
-        return tailRMS >= max(0.004, peak * 0.12)
+        if extraMs > 0 {
+            log.info("extended release tail by \(extraMs, privacy: .public)ms for trailing speech")
+        }
+    }
+
+    private func hasActiveTailSpeech() -> Bool {
+        let tail = lock.withLock { Array(samples.suffix(32_000)) }
+        return Self.tailIsActive(tail)
+    }
+
+    /// Predict the last captured frame for a replay with a known key-up
+    /// event. Like the microphone, never inspect samples beyond that instant.
+    static func captureEnd(in samples: [Float], releasedAt frame: Int, milliseconds: Int, adaptive: Bool) -> Int {
+        let initial = min(samples.count, frame + max(80, milliseconds) * 16)
+        guard adaptive else { return initial }
+        let limit = min(samples.count, initial + maximumExtensionMs * 16)
+        var end = initial
+        while end < limit, tailIsActive(Array(samples[max(0, end - 32_000)..<end])) {
+            end = min(end + extensionStepMs * 16, limit)
+        }
+        return end
+    }
+
+    /// Use a local noise floor and short frames. A loud key click minutes
+    /// earlier shouldn't make the quiet last syllable undetectable, and a
+    /// brief gap between consonants isn't the end of a word.
+    static func tailIsActive(_ samples: [Float], recentFrames: Int = 12) -> Bool {
+        let frame = 160  // 10 ms
+        guard samples.count >= frame * 2 else { return false }
+        let levels: [Float] = samples.withUnsafeBufferPointer { buffer in
+            stride(from: max(0, buffer.count - 32_000), through: buffer.count - frame, by: frame).map { start in
+                computeRMS(UnsafeBufferPointer(rebasing: buffer[start..<(start + frame)]))
+            }
+        }
+        let sorted = levels.sorted()
+        let floor = sorted[sorted.count / 10]
+        let speech = sorted[sorted.count * 9 / 10]
+        let threshold = max(0.0006, floor * 1.9, min(0.0025, speech * 0.06))
+        return levels.suffix(max(0, recentFrames)).filter { $0 > threshold }.count >= 2
     }
 
     static func computeRMS(_ samples: [Float]) -> Float {
@@ -256,7 +301,6 @@ final class Recorder {
                     let ms = Int(Date().timeIntervalSince(startedAt) * 1000)
                     log.info("first audio \(ms, privacy: .public)ms after press")
                 }
-                peakRMS = max(peakRMS, rms)
                 samples.append(contentsOf: chunk)
                 onCapture(Array(chunk))
             } else {

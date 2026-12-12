@@ -18,6 +18,7 @@ STACKS = [
     ("hybrid-qwen3-0.6b", ["--mode", "hybrid", "--base", "unified-stream", "--fuser", "qwen3-0.6b"]),
     ("hybrid-qwen3.5-0.8b", ["--mode", "hybrid", "--base", "unified-stream", "--fuser", "qwen3.5-0.8b"]),
     ("hybrid-qwen3-1.7b", ["--mode", "hybrid", "--base", "unified-stream", "--fuser", "qwen3-1.7b"]),
+    ("quality", ["--mode", "hybrid", "--qwen-asr", "1.7b-8bit", "--fuser", "qwen3-4b"]),
     ("hybrid-gemma4-e2b", ["--mode", "hybrid", "--base", "unified-stream", "--fuser", "gemma4-e2b"]),
 ]
 
@@ -93,7 +94,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("files", nargs="*", help="Explicit .wav files to evaluate")
     parser.add_argument("--limit", type=int, default=35, help="Max recent recordings to evaluate when no files are passed")
-    parser.add_argument("--stacks", nargs="*", help="Subset of stack names to run")
+    parser.add_argument("--stacks", nargs="*", choices=[s[0] for s in STACKS], help="Subset of stack names to run")
+    parser.add_argument("--realtime", action="store_true", help="Deliver recorded frames at speaking speed")
     parser.add_argument("--out", default="bench/results/recordings_eval.json")
     args = parser.parse_args()
 
@@ -109,7 +111,7 @@ def main():
         print("No recordings found!", file=sys.stderr)
         sys.exit(1)
 
-    print(f"Evaluating on {len(wavs)} saved recordings...")
+    print(f"Evaluating {len(wavs)} recordings with {'real-time' if args.realtime else 'accelerated'} replay...")
 
     # Original saved .txt baseline
     orig_texts = []
@@ -123,7 +125,7 @@ def main():
     results = {}
     for name, flags in selected:
         print(f"\n>>> Running {name}...")
-        res = run_stack(name, flags, wavs)
+        res = run_stack(name, flags + (["--realtime"] if args.realtime else []), wavs)
         if res:
             results[name] = res
             print(
@@ -134,8 +136,11 @@ def main():
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps({"original_anomalies": orig_anoms, "stacks": results}, indent=2))
+    with open(out_path, "w", opener=lambda path, flags: os.open(path, flags, 0o600)) as f:
+        json.dump({"realtime": args.realtime, "original_anomalies": orig_anoms, "stacks": results}, f, indent=2)
     print(f"\nSaved full results to {out_path}")
+    if len(results) != len(selected):
+        sys.exit(1)
 
 
 if __name__ == "__main__":

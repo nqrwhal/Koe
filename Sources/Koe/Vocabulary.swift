@@ -74,6 +74,15 @@ enum Vocabulary {
             .filter { !$0.isEmpty }
     }
 
+    /// A fuzzy spelling may not absorb the next ordinary word. Prefer
+    /// "Wispr Flow" over "Wispr Flow on" even when both pass the cutoff.
+    static func hasCloserSubspan(_ words: ArraySlice<String>, target: String) -> Bool {
+        guard words.count > 1 else { return false }
+        let score = similarity(letters(words.joined()), target)
+        return similarity(letters(words.dropFirst().joined()), target) >= score ||
+               similarity(letters(words.dropLast().joined()), target) >= score
+    }
+
     /// A span of words that almost spells a term but not exactly, e.g. "whisper flow" for "Wispr Flow",
     /// or matches a screen/cursor context term phonetically ("image" -> "Immich", "queue" -> "Kueue").
     /// Both recognizers can agree on such a mistake, so it still needs Fuser's judgment.
@@ -98,6 +107,9 @@ enum Vocabulary {
                     // Fuzzy matches only for longer terms: one edit turns "just" into "Rust".
                     let fuzzy = target.count >= 6 && similarity(candidate, target) >= 0.75
                     if candidate == target ? distinctiveCase && core != term : fuzzy {
+                        let slice = words[start..<start + size]
+                        if slice.dropLast().contains(where: { $0.last.map { ".,?!;:".contains($0) } == true }) { continue }
+                        if hasCloserSubspan(slice, target: target) { continue }
                         return (start..<start + size, term)
                     }
                 }
@@ -131,8 +143,15 @@ enum Vocabulary {
                         && similarity(candPhonetic, targetPhonetic) >= 0.80
                         && abs(candidate.count - target.count) <= 3
                     let editClose = target.count >= 5 && similarity(candidate, target) >= 0.78
+                    // A short prefix can disappear in noise ("pgvector"
+                    // heard as "vector"). Only offer this as a semantic
+                    // hint when a matching tool name is actually on screen.
+                    let lostPrefix = allowSingleEnglishHomophones && size == 1 && n == 1
+                        && candidate.count >= 6 && (1...2).contains(target.count - candidate.count)
+                        && target.hasSuffix(candidate) && isDictionaryWord(candidate)
                     let exactCaseDiff = candidate == target && term != term.lowercased() && core != term
-                    if exactCaseDiff || phoneticExact || phoneticClose || editClose {
+                    if exactCaseDiff || phoneticExact || phoneticClose || editClose || lostPrefix {
+                        if hasCloserSubspan(windowSlice, target: target) { continue }
                         return (start..<start + size, term)
                     }
                 }
@@ -149,7 +168,8 @@ enum Vocabulary {
         personal: [String],
         context: [String] = [],
         builtIn: [String],
-        limit: Int = 15
+        limit: Int = 15,
+        minimumSimilarity: Double = 0
     ) -> [String] {
         var windows: [(letters: String, phonetic: String)] = []
         var seenWindows = Set<String>()
@@ -189,7 +209,7 @@ enum Vocabulary {
                             }
                         }
                     }
-                    if bestScore >= threshold {
+                    if bestScore >= max(threshold, minimumSimilarity) {
                         scored.append((term, bestScore + bonus))
                     }
                 }
@@ -396,6 +416,18 @@ struct Speller {
 
         for term in terms {
             let letters = Vocabulary.letters(term)
+            // A doubled consonant in a product name is inaudible. Accept
+            // a single consonant only if that spelling isn't a real word.
+            if letters.count >= 6, term.first?.isUppercase == true, term.allSatisfy(\.isLetter),
+               !isEnglishWord(letters) {
+                let chars = Array(letters)
+                for i in 1..<chars.count where chars[i] == chars[i - 1] && !"aeiou".contains(chars[i]) {
+                    let alternate = String(chars[..<i] + chars[(i + 1)...])
+                    if spellings[alternate] == nil, !isEnglishWord(alternate) {
+                        spellings[alternate] = (term, [1])
+                    }
+                }
+            }
             guard letters.count >= 3, term != term.lowercased(), term != term.capitalized,
                   spellings[letters] == nil else { continue }
             guard !isEnglishWord(letters) else { continue }
@@ -425,9 +457,7 @@ struct Speller {
                 // Never join words across punctuation ("next. JS").
                 if window.dropLast().contains(where: { $0.last.map(Self.isPunctuation) ?? false }) { continue }
                 guard let entry = spellings[Vocabulary.letters(window.joined())], entry.words.contains(size) else { continue }
-                let leading = String(window.first!.prefix(while: Self.isPunctuation))
-                let trailing = String(window.last!.reversed().prefix(while: Self.isPunctuation).reversed())
-                out.append(leading + entry.term + trailing)
+                out.append(Self.replacing(window, with: entry.term))
                 i += size
                 continue next
             }
@@ -454,8 +484,13 @@ struct Speller {
                 for size in sizes where j + size <= words.count {
                     let window = words[j..<j + size]
                     if window.dropLast().contains(where: { $0.last.map(Self.isPunctuation) ?? false }) { continue }
-                    let candidate = Vocabulary.letters(window.joined())
+                    var candidate = Vocabulary.letters(window.joined())
                     guard !candidate.isEmpty else { continue }
+                    // Common unit suffixes in identifiers spoken in full.
+                    if rule.isContextOnly && size > 1 && rule.letters.hasSuffix("ms") &&
+                        candidate.hasSuffix("milliseconds") {
+                        candidate = String(candidate.dropLast("milliseconds".count)) + "ms"
+                    }
 
                     let exactStandard = (candidate == rule.letters)
                         && (size > 1 || rule.allowSingleEnglish || window.joined().lowercased().filter(\.isLetter) == rule.letters)
@@ -488,9 +523,8 @@ struct Speller {
                         && fuzzyAllowed
                         && (sim >= fuzzyThreshold || phoneticMatch)
                     if exactStandard || exactDot || fuzzy {
-                        let leading = String(window.first!.prefix(while: Self.isPunctuation))
-                        let trailing = String(window.last!.reversed().prefix(while: Self.isPunctuation).reversed())
-                        pOut.append(leading + rule.term + trailing)
+                        if !exactStandard && !exactDot && Vocabulary.hasCloserSubspan(window, target: rule.letters) { continue }
+                        pOut.append(Self.replacing(window, with: rule.term))
                         j += size
                         continue nextRule
                     }
@@ -500,6 +534,18 @@ struct Speller {
             j += 1
         }
         return pOut.joined(separator: " ")
+    }
+
+    // Preserve the surrounding punctuation without adding a second
+    // copy of a term's own symbols (e.g. ".env", "--dry-run" or "C++").
+    private static func replacing(_ window: ArraySlice<String>, with term: String) -> String {
+        var leading = String(window.first!.prefix(while: isPunctuation))
+        var trailing = String(window.last!.reversed().prefix(while: isPunctuation).reversed())
+        let prefix = term.prefix(while: isPunctuation)
+        let suffix = term.reversed().prefix(while: isPunctuation).reversed()
+        if !prefix.isEmpty && leading.hasSuffix(prefix) { leading.removeLast(prefix.count) }
+        if !suffix.isEmpty && trailing.hasPrefix(String(suffix)) { trailing.removeFirst(suffix.count) }
+        return leading + term + trailing
     }
 
     private static func spokenWordCount(for term: String) -> Int {
@@ -549,6 +595,10 @@ struct Speller {
         func flush(keepFinalDot: Bool) {
             defer { run = [] }
             guard run.count >= 2 else { out += run; return }
+            if run.count == 2, run.allSatisfy({ ["i", "a"].contains(Vocabulary.letters($0)) }) {
+                out += run
+                return
+            }
             var trailing = String(run.last!.reversed().prefix(while: isPunctuation).reversed())
             // "t. d." mid-sentence: the dots belong to the letters, not to the sentence.
             if trailing == "." && !keepFinalDot { trailing = "" }

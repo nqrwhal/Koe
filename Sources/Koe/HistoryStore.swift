@@ -13,6 +13,7 @@ struct HistoryEntry: Codable, Identifiable, Equatable {
     let baseMs: Int
     let qwenMs: Int
     let fuseMs: Int
+    let cleanupMs: Int?
     let segments: Int
     let modelSummary: String
     let audioFilename: String?
@@ -34,6 +35,7 @@ struct HistoryEntry: Codable, Identifiable, Equatable {
         baseMs: Int,
         qwenMs: Int,
         fuseMs: Int,
+        cleanupMs: Int? = nil,
         segments: Int,
         modelSummary: String,
         audioFilename: String? = nil,
@@ -54,6 +56,7 @@ struct HistoryEntry: Codable, Identifiable, Equatable {
         self.baseMs = baseMs
         self.qwenMs = qwenMs
         self.fuseMs = fuseMs
+        self.cleanupMs = cleanupMs
         self.segments = segments
         self.modelSummary = modelSummary
         self.audioFilename = audioFilename
@@ -68,7 +71,7 @@ struct HistoryEntry: Codable, Identifiable, Equatable {
 final class HistoryStore: ObservableObject {
     static let shared = HistoryStore()
 
-    static let defaultURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    nonisolated static let defaultURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("Koe/history.json")
 
     @Published private(set) var entries: [HistoryEntry] = []
@@ -117,12 +120,15 @@ final class HistoryStore: ObservableObject {
     }
 
     private func save() {
-        try? FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(
+            at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
+        )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted]
         encoder.dateEncodingStrategy = .iso8601
         if let data = try? encoder.encode(entries) {
             try? data.write(to: fileURL, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
         }
     }
 }

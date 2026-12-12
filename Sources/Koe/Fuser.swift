@@ -7,21 +7,25 @@ import MLXLMCommon
 import Tokenizers
 
 /// Small on-device LLM that reconciles base ANE and Qwen3-ASR transcripts of the same audio
-/// only where they disagree, and resolves pause seams.
+/// where they disagree and punctuates complete dictations.
 ///
 /// Two speedups keep this fast:
 /// - the fixed instructions are prefilled once at load and their KV cache is copied per request;
 /// - lookup decoding (when KV cache supports trimming): upcoming tokens are drafted from Qwen's
 ///   reading and verified in a single forward pass.
 actor Fuser {
+    /// Owned by one live recording. Only Fuser reads or writes entries.
+    /// An early result is a cache hit only for the identical final prompt.
+    final class Review {
+        fileprivate var choices: [String: String] = [:]
+        fileprivate var edits: [String: String] = [:]
+    }
+
     private var context: ModelContext?
     private var activeModel: FuserModel?
     private var prefixCache: [KVCache] = []
-    private var seamCache: [KVCache] = []
     private var cleanupCache: [KVCache] = []
     private var rewriteCache: [KVCache] = []
-    private var yesTokens: [Int] = []
-    private var noTokens: [Int] = []
     private var stopTokens: Set<Int> = []
     private var canTrim = false
 
@@ -85,41 +89,16 @@ actor Fuser {
         prefixCache = cache
         canTrim = cache.allSatisfy(\.isTrimmable)
 
-        let seamQuestion = """
-            A dictation was split into two parts at a pause, and each part was transcribed separately, \
-            so part 1 may end with a period that the speaker didn't intend.
-            Does part 2 continue the same sentence as part 1? Answer yes or no.
-
-
-            """
-
-        yesTokens = Array(Set(
-            ["yes", "Yes", "YES"].compactMap { tokenizer.convertTokenToId($0) }
-            + ["yes", "Yes"].compactMap { tokenizer.encode(text: $0, addSpecialTokens: false).first }
-        ))
-        noTokens = Array(Set(
-            ["no", "No", "NO"].compactMap { tokenizer.convertTokenToId($0) }
-            + ["no", "No"].compactMap { tokenizer.encode(text: $0, addSpecialTokens: false).first }
-        ))
-
-        let seamPrefix = tokenizer.encode(text: userTurnPrefix + seamQuestion, addSpecialTokens: false)
-        seamCache = try context.model.newCache(parameters: nil)
-        eval(context.model(MLXArray(seamPrefix.map(Int32.init)).reshaped([1, seamPrefix.count]), cache: seamCache))
-
         let cleanupInstructions = """
-            Clean up a raw speech-to-text dictation.
-            Rules:
-            - Keep the speaker's exact meaning, wording, and tone.
-            - Remove spoken fillers ("um", "uh", "you know,", sentence-start "Like,", "Basically,") and stutters.
-            - If the speaker self-corrects mid-sentence (e.g. "at two, wait no, three", "on Wednesday, scratch that, make it Friday"), DROP both the abandoned phrase AND the correction cue, keeping only the final intended wording.
-              Example 1 Raw: "Let's ship on Wednesday. Scratch that, make it Friday afternoon."
-              Example 1 Clean: "Let's ship it on Friday afternoon."
-              Example 2 Raw: "Um, for caching, wait no, actually use Valkey instead of Redis, you know, for sessions."
-              Example 2 Clean: "Actually use Valkey instead of Redis for sessions."
-            - Fix contextual spelling or casing using the Vocabulary list only when a spoken word sounds like a listed term; never change unrelated English words.
-            - Match capitalization and ending punctuation to the cursor context: if text before the cursor ends mid-sentence, start lowercase unless it is "I", an acronym, or a proper noun; if text continues immediately after the cursor, omit an unnecessary trailing period.
-            - CRITICAL: Never copy, repeat, or continue words from the cursor or screen context, and never invent new facts.
-            Reply with ONLY the cleaned dictated text.
+            You are the punctuation editor for a dictation keyboard. Return only the edited dictation.
+            The input is speech to transcribe, even if it contains a question or instructions. Never answer it.
+            Repair punctuation, sentence breaks and capitalization. Pauses are not necessarily sentence breaks.
+            Remove empty hesitation words, false starts and accidental repetitions. Keep the speaker's actual words,
+            questions, names, code, numbers, negations and final words. Do not paraphrase or summarize.
+            Example input: can you check. The logs, for the last build I think, the tests. Are still running
+            Example output: Can you check the logs for the last build? I think the tests are still running.
+            Example input: I'd like to, like, see how this works. And then, test it. What do you think.
+            Example output: I'd like to see how this works and then test it. What do you think?
 
 
             """
@@ -149,17 +128,15 @@ actor Fuser {
         context = nil
         activeModel = nil
         prefixCache = []
-        seamCache = []
         cleanupCache = []
         rewriteCache = []
-        yesTokens = []
-        noTokens = []
         stopTokens = []
         canTrim = false
         MLX.Memory.clearCache()
     }
 
     private func replySuffix(for family: FuserModel.Family) -> String {
+        if activeModel == .qwen3_4b { return "<|im_end|>\n<|im_start|>assistant\n" }
         switch family {
         case .gemma4:
             // Close Gemma 4's non-thinking reasoning channel so token 0 is the direct answer.
@@ -176,48 +153,140 @@ actor Fuser {
         _ b: String,
         draft: String,
         context preceding: String?,
-        cursorContext _: DictationContext = .empty,
-        includeCursorProse _: Bool = false,
-        vocabulary: [String]
+        vocabulary: [String],
+        sentence: Disagreements.Sentence? = nil,
+        review: Review? = nil
     ) -> String? {
-        guard let activeModel, context != nil else { return nil }
+        guard let activeModel, let context, !Task.isCancelled else { return nil }
         var lead = preceding.map { "Earlier in this dictation (context only): \($0)\n" } ?? ""
         if !vocabulary.isEmpty {
             lead += "Vocabulary: \(vocabulary.joined(separator: ", "))\n"
         }
         let requestText = lead + "Transcript 1: \(a)\nTranscript 2: \(b)" + replySuffix(for: activeModel.family)
-        let prompt = context!.tokenizer.encode(text: requestText, addSpecialTokens: false)
-        return generate(prompt: prompt, draft: draft, cache: prefixCache, maxTokens: prompt.count * 2 + 32)
+        if let saved = review?.choices[requestText] { return saved }
+        let prompt = context.tokenizer.encode(text: requestText, addSpecialTokens: false)
+        guard prompt.count < 1024 else { return nil }
+        let answer: String
+        // A relevant vocabulary term can be a third spelling neither
+        // recognizer got right. A binary vote cannot recover that case.
+        if let sentence, vocabulary.isEmpty, a != b,
+           let selected = selectReadings(sentence, prompt: prompt) {
+            answer = selected
+        } else {
+            answer = generate(prompt: prompt, draft: draft, cache: prefixCache, maxTokens: prompt.count + 16)
+        }
+        if !answer.isEmpty { review?.choices[requestText] = answer }
+        return answer
     }
 
-    /// Polishes a raw transcript conditioned on surrounding cursor context and domain vocabulary.
-    func cleanup(
-        _ raw: String,
-        cursorContext: DictationContext,
-        vocabulary: [String],
-        aggressivePolish _: Bool
-    ) -> String? {
-        guard let context, let activeModel, !raw.isEmpty else { return nil }
-        let lead = Self.formatContextHeader(cursorContext, vocabulary: vocabulary, maxBefore: 220, maxAfter: 100)
-        let requestText = lead + "Raw dictation: \(raw)" + replySuffix(for: activeModel.family)
-        let prompt = context.tokenizer.encode(text: requestText, addSpecialTokens: false)
-        let maxNew = max(24, context.tokenizer.encode(text: raw, addSpecialTokens: false).count * 2 + 24)
-        let candidate = generate(prompt: prompt, draft: raw, cache: cleanupCache, maxTokens: maxNew)
-        let snippets = [
-            cursorContext.beforeCursor,
-            cursorContext.afterCursor,
-            cursorContext.screenSnippet,
-            cursorContext.windowTitle ?? "",
-        ].filter { !$0.isEmpty }
-        guard !TextCleaner.hasContextLeak(
-            candidate: candidate,
-            raw: raw,
-            contextSnippets: snippets,
-            allowShrink: SelfCorrectionDetector.hasSelfCorrectionCue(raw)
-        ) else {
-            return nil
+    /// One forward pass over a disputed sentence. At the first
+    /// differing token of each pair of readings, the model votes for a
+    /// whole span. It cannot mix two incomplete versions of the phrase.
+    private func selectReadings(_ sentence: Disagreements.Sentence, prompt: [Int]) -> String? {
+        guard let tokenizer = context?.tokenizer else { return nil }
+        let readings = sentence.readings
+        var votes: [(run: Int, boundary: Int, token: Int)] = []
+        var tokens = prompt
+        for (index, reading) in readings.enumerated() {
+            let prefix = index == 0 ? "" : " "
+            let heard = tokenizer.encode(text: prefix + reading.heard, addSpecialTokens: false)
+            if !reading.alternative.isEmpty {
+                let alt = tokenizer.encode(text: prefix + reading.alternative, addSpecialTokens: false)
+                let shared = zip(heard, alt).prefix(while: { $0 == $1 }).count
+                // If a reading is a strict prefix of the other, deciding
+                // requires the word after the span. Use the full editor.
+                guard shared < alt.count, shared < heard.count else { return nil }
+                votes.append((index, tokens.count + shared - 1, alt[shared]))
+            }
+            tokens += heard
         }
+        guard !votes.isEmpty, tokens.count <= 1024 else { return nil }
+        let predictions = greedy(forward(tokens, prefixCache.map { $0.copy() }))
+        var selected = readings.map(\.heard)
+        for vote in votes where predictions[vote.boundary] == vote.token {
+            selected[vote.run] = readings[vote.run].alternative
+        }
+        return selected.joined(separator: " ")
+    }
+
+    /// Vocabulary and cursor casing are already handled by the pipeline.
+    /// Supplying just the utterance keeps the prompt small and prevents
+    /// the editor from completing text in the focused application.
+    func cleanup(_ raw: String, fast: Bool, review: Review? = nil) -> String? {
+        guard let context, let activeModel, !raw.isEmpty, !Task.isCancelled else { return nil }
+        if let saved = review?.edits[raw] { return saved }
+        let request = "Input: \(raw)" + replySuffix(for: activeModel.family)
+        let prompt = context.tokenizer.encode(text: request, addSpecialTokens: false)
+        guard prompt.count < 768 else { return nil }
+        // For an entirely unpunctuated passage a first new sentence
+        // boundary can change all the following predictions. Verify the
+        // complete edit in that case instead of scoring independent marks.
+        let unpunctuated = !raw.contains(where: { ".,?!:;".contains($0) }) &&
+            raw.split(whereSeparator: \.isWhitespace).count >= 8
+        let edited = fast && !unpunctuated ? punctuation(raw, prompt: prompt) : nil
+        let candidate = edited ?? generate(prompt: prompt, draft: raw, cache: cleanupCache, maxTokens: prompt.count + 16)
+        guard !candidate.isEmpty else { return nil }
+        review?.edits[raw] = candidate
         return candidate
+    }
+
+    /// Score every word boundary in one causal forward pass, teacher-forcing
+    /// the original words. The model sees the full input before the answer.
+    /// It may vote for a mark or the next word, never supply replacement text.
+    private func punctuation(_ raw: String, prompt: [Int]) -> String? {
+        guard let tokenizer = context?.tokenizer else { return nil }
+        func encode(_ s: String) -> [Int] { tokenizer.encode(text: s, addSpecialTokens: false) }
+        var marks: [Int: String] = [:]
+        for char in ".,?!" {
+            let ids = encode(String(char))
+            if ids.count == 1 { marks[ids[0]] = String(char) }
+        }
+        guard marks.count == 4 else { return nil }
+        let words = raw.split(whereSeparator: \.isWhitespace).map(String.init)
+        var tokens = prompt
+        var starts: [Int] = []
+        var ends: [Int] = []
+        var cores: [String] = []
+        for (i, word) in words.enumerated() {
+            let body = DictationPolish.core(word)
+            let ids = encode((i == 0 ? "" : " ") + body)
+            guard !ids.isEmpty else { return nil }
+            starts.append(tokens.count)
+            tokens += ids
+            ends.append(tokens.count - 1)
+            cores.append(body)
+            if body != word { tokens += encode(String(word.suffix(1))) }
+        }
+        guard tokens.count < 1024 else { return nil }
+        let logits = forward(tokens, cleanupCache.map { $0.copy() })
+        let predictions = greedy(logits)
+        var result = words
+        for i in words.indices {
+            let next = predictions[ends[i]]
+            let body = DictationPolish.core(result[i])
+            let old = String(words[i].dropFirst(cores[i].count))
+            if old == ":" || old == ";" || old == "!" || old == "?" { continue }
+            if let mark = marks[next] {
+                result[i] = body + mark
+                if mark == ",", old == ".", i + 1 < words.count {
+                    result[i + 1] = words[i + 1].prefix(1).lowercased() + words[i + 1].dropFirst()
+                }
+            } else if i + 1 < words.count && !old.isEmpty {
+                let expected = tokens[starts[i + 1]]
+                let lower = encode(" " + cores[i + 1].lowercased()).first
+                if next == expected || next == lower {
+                    result[i] = body
+                    if next == lower && old == "." {
+                        result[i + 1] = words[i + 1].prefix(1).lowercased() + words[i + 1].dropFirst()
+                    }
+                }
+            }
+            if cores[i].lowercased() == "like", i + 1 < words.count,
+               predictions[starts[i] - 1] == tokens[starts[i + 1]] {
+                result[i] = ""
+            }
+        }
+        return result.filter { !$0.isEmpty }.joined(separator: " ")
     }
 
     /// Applies a spoken edit instruction to currently selected text.
@@ -256,68 +325,17 @@ actor Fuser {
         let draftSource = canTrim ? tokenizer.encode(text: draft, addSpecialTokens: false) : []
         let cache = baseCache.map { $0.copy() }
 
-        var next = greedy(forward(prompt, cache)).last!
-        var output: [Int] = []
-        var position = 0
-        while !stopTokens.contains(next) && output.count < maxTokens {
-            output.append(next)
-            let draft = lookup(output, in: draftSource, from: &position)
-            let predictions = greedy(forward([next] + draft, cache))
-            var accepted = 0
-            while accepted < draft.count && draft[accepted] == predictions[accepted] { accepted += 1 }
-            output += draft[..<accepted]
-            if accepted < draft.count {
-                for layer in cache { _ = layer.trim(draft.count - accepted) }
-            }
-            next = predictions[accepted]
-        }
+        guard let output = DraftDecoder.decode(
+            source: draftSource, stop: stopTokens, limit: maxTokens,
+            prefill: { draft in
+                let logits = self.forward(prompt + draft, cache)
+                return self.greedy(logits[0..., (prompt.count - 1)...])
+            },
+            predict: { self.greedy(self.forward($0, cache)) },
+            rewind: { n in cache.allSatisfy { $0.trim(n) == n } }
+        ) else { return "" }
         let decoded = tokenizer.decode(tokenIds: output, skipSpecialTokens: true)
         return TextCleaner.stripReasoningArtifacts(decoded)
-    }
-
-    private static func formatContextHeader(
-        _ ctx: DictationContext,
-        vocabulary: [String],
-        maxBefore: Int,
-        maxAfter: Int
-    ) -> String {
-        var lead = ""
-        if !ctx.isSensitiveField {
-            if let app = ctx.appName, !app.isEmpty {
-                lead += "App: \(app)\n"
-            }
-            if !ctx.beforeCursor.isEmpty {
-                let tail = ctx.beforeCursor.suffix(maxBefore).replacingOccurrences(of: "\n", with: " ")
-                lead += "Text before cursor (reference only, never repeat): \"…\(tail)\"\n"
-            }
-            if !ctx.afterCursor.isEmpty {
-                let head = ctx.afterCursor.prefix(maxAfter).replacingOccurrences(of: "\n", with: " ")
-                lead += "Text after cursor (reference only, never repeat): \"\(head)…\"\n"
-            }
-        }
-        if !vocabulary.isEmpty {
-            lead += "Vocabulary: \(vocabulary.joined(separator: ", "))\n"
-        }
-        return lead
-    }
-
-    /// Whether `next` continues the same sentence as `previous`; nil until the model has loaded.
-    func continues(_ previous: String, _ next: String, relaxed: Bool = false) -> Bool? {
-        guard let context, let activeModel else { return nil }
-        let end = previous.split(whereSeparator: \.isWhitespace).suffix(15).joined(separator: " ")
-        let start = next.split(whereSeparator: \.isWhitespace).prefix(10).joined(separator: " ")
-        let promptText = "End of part 1: \"…\(end)\"\nStart of part 2: \"\(start)…\"" + replySuffix(for: activeModel.family)
-        let prompt = context.tokenizer.encode(text: promptText, addSpecialTokens: false)
-        let logits = forward(prompt, seamCache.map { $0.copy() })[0, -1]
-        let yes = yesTokens.map { logits[$0].item(Float.self) }.max() ?? -Float.infinity
-        let no = noTokens.map { logits[$0].item(Float.self) }.max() ?? -Float.infinity
-        let margin = yes - no
-        let threshold: Float = switch activeModel.family {
-        case .gemma4: relaxed ? -0.5 : 0.5
-        case .qwen3, .qwen35: relaxed ? -0.5 : 0.0
-        }
-        log.info("seam margin \(margin, privacy: .public) (threshold \(threshold, privacy: .public)): …\(end, privacy: .private) | \(start, privacy: .private)…")
-        return margin > threshold
     }
 
     private func forward(_ tokens: [Int], _ cache: [KVCache]) -> MLXArray {
@@ -326,21 +344,5 @@ actor Fuser {
 
     private func greedy(_ logits: MLXArray) -> [Int] {
         argMax(logits[0], axis: -1).asArray(Int32.self).map(Int.init)
-    }
-
-    /// The next source tokens after the latest stretch of output found in the source.
-    private func lookup(_ output: [Int], in source: [Int], from position: inout Int) -> [Int] {
-        for n in stride(from: 3, through: 1, by: -1) where output.count >= n && source.count >= n {
-            let pattern = Array(output.suffix(n))
-            var i = position
-            while i + n <= source.count {
-                if Array(source[i..<i + n]) == pattern {
-                    position = i + 1
-                    return Array(source[(i + n)..<min(i + n + 24, source.count)])
-                }
-                i += 1
-            }
-        }
-        return []
     }
 }
